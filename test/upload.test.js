@@ -1,8 +1,10 @@
+import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import assert from 'node:assert/strict';
 import { File } from 'node:buffer';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import * as responses from '../functions/utils/apiResponse.js';
 import { png } from './helpers/files.js';
+import { sqliteDatabase } from './helpers/database.js';
 
 describe('upload', () => {
     let db, tools, mocks, storage, waits;
@@ -16,8 +18,7 @@ describe('upload', () => {
         mocks = {
             ...tools,
             ...responses,
-            getDatabase: () => db,
-            checkDatabaseConfig: () => ({ usingD1: false }),
+            getDatabase: () => getDatabase({ img_url: db }),
             fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: false }, recordUploadIp: true } }),
             fetchUploadConfig: async () => ({
                 cfr2: { channels: [{ name: 'mock' }] },
@@ -325,22 +326,24 @@ describe('upload', () => {
     for (const [channel, fileType, expected, responseFormat] of [
         ['cfr2', 'application/octet-stream; charset=binary', 'image/png', 'array'],
         ['s3', 'application/pdf', 'application/pdf', 'object'],
+        ['huggingface', 'image/png', 'image/png', 'array'],
     ]) {
         it(`normalizes ${channel} chunk session, multipart headers and ${responseFormat} merged metadata: ${fileType}`, async () => {
             const expiresAt = Date.now() + 3600000;
             mocks.resolveUploadExpiry = async () => ({ expiresAt });
             mocks.fetchPageConfig = async () => ({ config: [{ id: 'urlPrefix', value: 'https://cdn.test/' }] });
-            const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks, {
-                // The existing route leaves its timeout scheduled after a successful
-                // upload. Do not keep the test process alive for that timeout.
-                setTimeout: (...args) => setTimeout(...args).unref(),
-            });
+            const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks);
             const form = new FormData();
             form.set('originalFileName', 'photo.png');
             form.set('originalFileType', fileType);
             form.set('totalChunks', '1');
             const uploadContext = context(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
             uploadContext.uploadConfig = await mocks.fetchUploadConfig();
+            if (channel === 'huggingface') {
+                const hf = uploadContext.uploadConfig.huggingface;
+                hf.channels.unshift({ name: 'photos', storageType: 'bucket', repo: 'owner/photos' });
+                mocks.HuggingFaceAPI.fromChannel = () => ({ async createRepoIfNotExists() {} });
+            }
             uploadContext.uploadIp = '192.0.2.1';
             uploadContext.securityConfig.upload.recordUploadIp = true;
             const initialized = await chunk.initializeChunkedUpload(uploadContext);
@@ -350,6 +353,11 @@ describe('upload', () => {
             const { uploadId } = initBody;
             const session = JSON.parse(await db.get(`upload_session_${uploadId}`));
             assert.equal(session.originalFileType, expected);
+            if (channel === 'huggingface') {
+                assert.equal(session.channelName, 'photos');
+                uploadContext.uploadConfig.huggingface.channels.reverse();
+                uploadContext.url.searchParams.set('channelName', 'mock');
+            }
             assert.equal('uploadIp' in session || 'ipAddress' in session, false);
 
             const partForm = new FormData();
@@ -383,11 +391,84 @@ describe('upload', () => {
             const metadata = (await db.getWithMetadata(src.slice('/file/'.length))).metadata;
             assert.equal(metadata.FileType, expected);
             assert.equal(metadata.FileSizeBytes, 24);
+            if (channel === 'huggingface') {
+                assert.equal(metadata.Channel, 'HuggingFace');
+                assert.equal(metadata.ChannelName, 'photos');
+                assert.equal(metadata.S3FileKey, src.slice('/file/'.length));
+            }
             assert.equal('UploadIP' in metadata || 'UploadAddress' in metadata, false);
             await Promise.all(waits);
             assert.deepEqual(completed, [{ id: src.slice('/file/'.length), preview: undefined }]);
         });
     }
+
+    it('reuses the multipart upload when KV retries a failed first part and checks a delayed listing', async () => {
+        const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks);
+        const adapter = mocks.getDatabase();
+        const ctx = context('https://test/upload?uploadChannel=cfr2', new FormData());
+        ctx.uploadConfig = await mocks.fetchUploadConfig();
+        ctx.env.img_r2.createMultipartUpload = () => assert.fail('first part must reuse the upload');
+        const metadata = {
+            uploadId: 'retry', totalChunks: 2, originalFileName: 'file.zip',
+            originalFileType: 'application/zip', uploadChannel: 'cfr2',
+        };
+        await adapter.put('multipart_retry', JSON.stringify({ uploadId: 'existing', key: 'file.zip' }));
+        await adapter.putUploadChunk('chunk_retry_000', new ArrayBuffer(4), { ...metadata, chunkIndex: 0, status: 'failed' });
+        const chunks = await chunk.listUploadChunks(adapter, 'retry', 2);
+        await adapter.putUploadChunk('chunk_retry_001', '', {
+            ...metadata, chunkIndex: 1, status: 'completed', uploadResult: { partNumber: 2, size: 1 },
+        });
+        await chunk.retryFailedChunks(ctx, adapter, chunks, 'retry', 2);
+        assert.equal(chunks.length, 2);
+        assert.ok(chunks.every(part => part.status === 'completed'));
+        assert.equal(chunks[0].uploadResult.multipartUploadId, 'existing');
+        assert.equal(chunks[1].uploadResult.partNumber, 2);
+    });
+
+    it('merges 256 Bucket parts in a bounded number of D1 queries and only removes this upload', async () => {
+        const { db, sqlite } = await sqliteDatabase();
+        try {
+            mocks.getDatabase = () => db;
+            const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks);
+            const merge = await loadFunction('functions/upload/chunkMerge.js', { ...mocks, ...chunk });
+            const uploadId = 'upload_example';
+            const session = {
+                uploadId, totalChunks: 256, originalFileName: 'asset.zip', uploadChannel: 'huggingface',
+                channelName: 'bucket', expiresAt: Date.now() + 60000,
+            };
+            await db.put(`upload_session_${uploadId}`, JSON.stringify(session));
+            await db.put(`multipart_${uploadId}`, JSON.stringify({ key: 'asset.zip', uploadId: 'local' }));
+            await db.put(`chunk_${uploadId}_other_000`, 'keep');
+            for (let i = 0; i < session.totalChunks; i++) {
+                await db.putUploadChunk(`chunk_${uploadId}_${String(i).padStart(3, '0')}`, '', {
+                    uploadId, chunkIndex: i, status: 'completed',
+                    uploadResult: { etag: 'etag', partNumber: i + 1, size: 16 * 1024 * 1024 },
+                });
+            }
+            const form = new FormData();
+            form.set('originalFileName', session.originalFileName);
+            form.set('uploadId', uploadId);
+            form.set('totalChunks', String(session.totalChunks));
+            const ctx = context('https://test/upload?uploadChannel=huggingface', form);
+            ctx.uploadConfig = { huggingface: { channels: [{ name: 'bucket', storageType: 'bucket', repo: 'owner/photos' }] } };
+            const prepare = sqlite.prepare.bind(sqlite);
+            let queries = 0;
+            sqlite.prepare = sql => {
+                queries++;
+                return prepare(sql);
+            };
+            const response = await merge.handleChunkMerge(ctx);
+            assert.equal(response.status, 200, await response.clone().text());
+            assert.ok(queries <= 10, `Merge used ${queries} queries`);
+            assert.equal((await db.getFile('asset.zip')).metadata.FileSizeBytes, 4 * 1024 ** 3);
+            assert.equal(await db.get(`chunk_${uploadId}_other_000`), 'keep');
+            assert.equal((await db.list({ prefix: `chunk_${uploadId}_` })).keys.length, 1);
+            assert.equal(await db.get(`multipart_${uploadId}`), null);
+            assert.equal(await db.get(`upload_session_${uploadId}`), null);
+        } finally {
+            sqlite.db.close();
+        }
+    });
 
     it('accepts absent MIME at chunk initialization and keeps required filename validation', async () => {
         const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks);

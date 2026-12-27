@@ -1,5 +1,6 @@
-import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
-import { createS3Client } from '../../../utils/storage/s3Client.js';
+import { usesS3Storage } from '../../../utils/storage/storageRouting.js';
+import { DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
+import { copyS3Object, createS3Client } from '../../../utils/storage/s3Client.js';
 import { WebDAVAPI } from '../../../utils/storage/webdavAPI.js';
 import { resolveS3Credentials, resolveWebDAVCredentials } from '../../../utils/metadata/channelCredentials.js';
 import { cleanPersistedMetadata } from '../../../utils/metadata/metadataSecurity.js';
@@ -8,7 +9,7 @@ import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { batchMoveFilesInIndex } from '../../../utils/indexManager.js';
 import { mapConcurrent, resolveBatch, runBatch } from '../../../utils/fileBatch.js';
 import { isFileId } from '../../../utils/fileId.js';
-import { buildExpiryMarkerKey, getExpiresAt, isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
+import { isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
 import { sanitizeUploadFolder } from '../../../upload/uploadTools.js';
 
 export async function onRequest(context) {
@@ -114,40 +115,19 @@ async function moveFile(batch, fileId, newFileId) {
 
     // 先保存目标记录。写入失败时撤销本次复制，保留原文件。
     try {
-        if (db.moveFile) {
-            const moved = await db.moveFile(fileId, newFileId, source.value, metadata);
-            if (!moved) throw new Error('Source or destination changed');
-        } else {
-            await db.put(newFileId, source.value, { metadata });
-        }
+        const confirmed = await db.moveFile(fileId, newFileId, source.value, metadata);
+        if (!confirmed) return { error: 'VERIFY_MOVE' };
     } catch (error) {
         await storage.rollback?.();
         throw error;
     }
 
-    if (!db.moveFile) {
-        try {
-            await db.delete(fileId);
-        } catch (error) {
-            // KV 可能已删除源记录但响应中断，保留已写入的目标，避免两边都丢失。
-            console.error('Could not confirm source deletion:', error);
-            return { error: 'VERIFY_MOVE' };
-        }
-    }
     let cleanupPending = false;
     try {
         await storage.removeSource?.();
     } catch (error) {
         console.warn('Failed to remove old storage object:', error);
         cleanupPending = true;
-    }
-    const expiresAt = getExpiresAt(metadata);
-    if (expiresAt !== null && !db.listExpiredFiles) {
-        try {
-            await db.delete(buildExpiryMarkerKey(expiresAt, fileId));
-        } catch (error) {
-            console.warn('Failed to remove previous expiry marker:', error);
-        }
     }
     return { metadata, cleanupPending };
 }
@@ -171,7 +151,7 @@ async function prepareStorageMove(batch, fileId, newFileId, original, metadata) 
         return { rollback: () => bucket.delete(newFileId), removeSource: () => bucket.delete(fileId) };
     }
 
-    if (original.Channel === 'S3') {
+    if (usesS3Storage(original)) {
         const credentials = await resolveS3Credentials(db, env, original, batch);
         const { bucketName: Bucket, key } = credentials;
         if (!Bucket || !key) return { error: 'MISSING' };
@@ -183,8 +163,7 @@ async function prepareStorageMove(batch, fileId, newFileId, original, metadata) 
         } catch (error) {
             if (error.$metadata?.httpStatusCode !== 404) throw error;
         }
-        const encodedKey = key.split('/').map(encodeURIComponent).join('/');
-        await client.send(new CopyObjectCommand({ Bucket, CopySource: '/' + Bucket + '/' + encodedKey, Key: newFileId }));
+        await copyS3Object(client, Bucket, key, newFileId);
         metadata.S3FileKey = newFileId;
         return {
             rollback: () => client.send(new DeleteObjectCommand({ Bucket, Key: newFileId })),

@@ -1,10 +1,12 @@
+import { HuggingFaceAPI } from '../utils/storage/huggingfaceAPI.js';
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ======= 客户端分块上传处理 ======= */
-import { createResponse, checkUploadFormat, selectConsistentChannel, buildUniqueFileId, endUpload } from './uploadTools';
+import { createResponse, selectUploadChannel, bindChunkChannel, multipartS3Channel, checkUploadFormat, selectConsistentChannel, buildUniqueFileId, endUpload } from './uploadTools';
 import { TelegramAPI } from '../utils/storage/telegramAPI';
 import { DiscordAPI } from '../utils/storage/discordAPI';
 import { CreateMultipartUploadCommand, UploadPartCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
-import { getDatabase, checkDatabaseConfig } from '../utils/databaseAdapter.js';
+import { mapConcurrent } from '../utils/fileBatch.js';
+import { getDatabase } from '../utils/databaseAdapter.js';
 import { fetchPageConfig } from '../utils/sysConfig.js';
 import { resolveFileType } from '../utils/mimeTypes.js';
 
@@ -21,7 +23,7 @@ export async function initializeChunkedUpload(context) {
         const originalFileType = resolveFileType(originalFileName, formdata.get('originalFileType'));
         const totalChunks = parseInt(formdata.get('totalChunks'));
 
-        if (!originalFileName || !originalFileType || !totalChunks) {
+        if (!originalFileName || !originalFileType || !Number.isSafeInteger(totalChunks) || totalChunks < 1) {
             return createResponse('Error: Missing initialization parameters', { status: 400 });
         }
 
@@ -39,7 +41,19 @@ export async function initializeChunkedUpload(context) {
             return createResponse('Error: WebDAV channel does not support chunked uploads. Please use non-chunked upload within your Cloudflare request body limit.', { status: 400 });
         }
         // 获取指定的渠道名称
-        const channelName = url.searchParams.get('channelName') || '';
+        let channelName = url.searchParams.get('channelName') || '';
+        if (uploadChannel === 'huggingface') {
+            const channel = selectUploadChannel(context.uploadConfig.huggingface, channelName);
+            if (!channel) return createResponse('No Hugging Face channel available.', { status: 400 });
+            channelName = channel.name;
+            // Dataset 通过 LFS 直传，无需在数据库创建分块会话。
+            if (channel.storageType !== 'bucket') {
+                return createResponse(JSON.stringify({ success: true, storageType: 'dataset', channelName }), {
+                    headers: { 'Content-Type': 'application/json' }
+                });
+            }
+            await HuggingFaceAPI.fromChannel(channel).createRepoIfNotExists();
+        }
 
         // 存储上传会话信息
         const sessionInfo = {
@@ -98,7 +112,7 @@ export async function handleChunkUpload(context) {
         const originalFileName = formdata.get('originalFileName');
         const originalFileType = resolveFileType(originalFileName, formdata.get('originalFileType'));
 
-        if (!chunk || chunkIndex === null || !totalChunks || !uploadId || !originalFileName || !originalFileType) {
+        if (!chunk || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks || !totalChunks || !uploadId || !originalFileName || !originalFileType) {
             return createResponse('Error: Missing chunk upload parameters', { status: 400 });
         }
 
@@ -126,43 +140,27 @@ export async function handleChunkUpload(context) {
         }
 
         // 获取上传渠道
-        const uploadChannel = url.searchParams.get('uploadChannel') || sessionInfo.uploadChannel || 'telegram';
+        const uploadChannel = bindChunkChannel(context, sessionInfo);
         if (uploadChannel === 'webdav') {
             return createResponse('Error: WebDAV channel does not support chunked uploads. Please use non-chunked upload within your Cloudflare request body limit.', { status: 400 });
         }
-        // 获取指定的渠道名称
-        const channelName = url.searchParams.get('channelName') || sessionInfo.channelName || '';
-
-        // 将渠道名称存入 context
-        context.specifiedChannelName = channelName;
-
-        // 立即创建分块记录，标记为"uploading"状态
-        const chunkKey = `chunk_${uploadId}_${chunkIndex.toString().padStart(3, '0')}`;
+        // 分块请求同步等待存储端结果。只写最终状态，避免短时间内重复写同一个 KV 键。
+        const chunkKey = chunkKeyFor(uploadId, chunkIndex);
         const chunkData = await chunk.arrayBuffer();
-        const uploadStartTime = Date.now();
-        const initialChunkMetadata = {
+        const metadata = {
             uploadId,
             chunkIndex,
             totalChunks,
             originalFileName,
             originalFileType,
-            chunkSize: chunkData.byteLength,
-            uploadTime: uploadStartTime,
-            uploadStartTime: uploadStartTime,
-            status: 'uploading',
-            uploadChannel,
-            timeoutThreshold: uploadStartTime + 60000 // 1分钟超时阈值
+            uploadChannel
         };
 
-        // 立即保存分块记录和数据，设置过期时间
-        const { usingD1 } = checkDatabaseConfig(env);
-        await db.put(chunkKey, usingD1 ? '' : chunkData, {
-            metadata: initialChunkMetadata,
-            expirationTtl: 3600 // 1小时过期
-        });
-
-        // 同步上传分块到存储端，添加超时保护
-        await uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, usingD1 ? chunkData : undefined);
+        const result = await uploadChunkToStorageWithTimeout(context, db, chunkKey, chunkData, metadata);
+        // 不保留分块内容的数据库需要客户端重发失败的分块。
+        if (!result && !db.storesChunkData) {
+            return createResponse('Error: Failed to upload chunk', { status: 500 });
+        }
 
         return createResponse(JSON.stringify({
             success: true,
@@ -211,158 +209,65 @@ export async function handleCleanupRequest(context, uploadId, totalChunks) {
 
 /* ======= 单个分块上传到不同渠道的存储端 ======= */
 
-// 带超时保护的异步上传分块到存储端
-async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData) {
-    const { env } = context;
-    const db = getDatabase(env);
-    const chunkKey = `chunk_${uploadId}_${chunkIndex.toString().padStart(3, '0')}`;
-    const UPLOAD_TIMEOUT = 180000; // 3分钟超时
-
+// 只在存储端上传成功后写入完成状态，避免超时后异步覆盖重试结果。
+async function uploadChunkToStorageWithTimeout(context, db, key, data, metadata, maxRetries = 3, timeout = 180000) {
+    let timer;
+    let uploadResult;
     try {
-        // 设置超时 Promise
-        const timeoutPromise = new Promise((_, reject) => {
-            setTimeout(() => reject(new Error('Upload timeout')), UPLOAD_TIMEOUT);
+        const deadline = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Upload timeout')), timeout);
         });
-
-        // 执行实际上传
-        const uploadPromise = uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData);
-
-        // 竞速执行
-        await Promise.race([uploadPromise, timeoutPromise]);
-
+        uploadResult = await Promise.race([uploadChunkToStorage(context, data, metadata, maxRetries), deadline]);
     } catch (error) {
-        console.error(`Chunk ${chunkIndex} upload failed or timed out:`, error);
+        await db.putUploadChunk(key, data, {
+            ...metadata,
+            status: error.message === 'Upload timeout' ? 'timeout' : 'failed',
+            error: error.message,
+            failedTime: Date.now()
+        });
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
 
-        // 超时或失败时，更新状态为超时/失败
-        try {
-            const { usingD1 } = checkDatabaseConfig(env);
-            const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
-            if (chunkRecord && chunkRecord.metadata) {
-                const isTimeout = error.message === 'Upload timeout';
-                const errorMetadata = {
-                    ...chunkRecord.metadata,
-                    status: isTimeout ? 'timeout' : 'failed',
-                    error: error.message,
-                    failedTime: Date.now(),
-                    isTimeout: isTimeout
-                };
+    await db.putUploadChunk(key, '', { ...metadata, status: 'completed', uploadResult, completedTime: Date.now() });
+    return uploadResult;
+}
 
-                // 保留原始数据以便重试（D1模式下不保存二进制数据，避免SQLITE_TOOBIG）
-                await db.put(chunkKey, usingD1 ? '' : chunkRecord.value, {
-                    metadata: errorMetadata,
-                    expirationTtl: 3600
-                });
-            }
-        } catch (metaError) {
-            console.error('Failed to save timeout/error metadata:', metaError);
+async function uploadChunkToStorage(context, chunkData, chunkMetadata, maxRetries) {
+    const { chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel } = chunkMetadata;
+    for (let retry = 0; retry < maxRetries; retry++) {
+        // 根据渠道上传分块
+        let uploadResult = null;
+
+        if (uploadChannel === 'cfr2') {
+            uploadResult = await uploadSingleChunkToR2Multipart(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
+        } else if (uploadChannel === 's3') {
+            uploadResult = await uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
+        } else if (uploadChannel === 'telegram') {
+            uploadResult = await uploadSingleChunkToTelegram(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
+        } else if (uploadChannel === 'discord') {
+            uploadResult = await uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
         }
+        if (uploadResult?.success) return uploadResult;
+        if (retry === maxRetries - 1) throw new Error(uploadResult?.error || 'Chunk upload failed');
     }
 }
 
-// 异步上传分块到存储端，失败自动重试
-async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData) {
-    const { env } = context;
-    const db = getDatabase(env);
-
-    const chunkKey = `chunk_${uploadId}_${chunkIndex.toString().padStart(3, '0')}`;
-
-    const MAX_RETRIES = 3;
-
-    try {
-        let chunkMetadata;
-
-        if (chunkData !== undefined) {
-            const chunkRecord = await db.getWithMetadata(chunkKey);
-            chunkMetadata = (chunkRecord && chunkRecord.metadata) ? chunkRecord.metadata : {};
-        } else {
-            // 从数据库读取分块数据和metadata
-            const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
-            if (!chunkRecord || !chunkRecord.value) {
-                console.error(`Chunk ${chunkIndex} data not found in database`);
-                return;
-            }
-
-            chunkData = chunkRecord.value;
-            chunkMetadata = chunkRecord.metadata;
+// 首片重试时沿用原来的上传会话，否则先上传成功的其他分块将无法合并。
+async function getMultipartInfo(db, uploadId, chunkIndex, create) {
+    const key = `multipart_${uploadId}`;
+    for (let attempt = 0; attempt < 30; attempt++) {
+        const stored = await db.get(key);
+        if (stored) return JSON.parse(stored);
+        if (chunkIndex === 0) {
+            const info = await create();
+            await db.put(key, JSON.stringify(info), { expirationTtl: 3600 });
+            return info;
         }
-
-        for (let retry = 0; retry < MAX_RETRIES; retry++) {
-            // 根据渠道上传分块
-            let uploadResult = null;
-
-            if (uploadChannel === 'cfr2') {
-                uploadResult = await uploadSingleChunkToR2Multipart(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
-            } else if (uploadChannel === 's3') {
-                uploadResult = await uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
-            } else if (uploadChannel === 'telegram') {
-                uploadResult = await uploadSingleChunkToTelegram(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
-            } else if (uploadChannel === 'discord') {
-                uploadResult = await uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
-            }
-
-            if (uploadResult && uploadResult.success) {
-                // 上传成功，更新状态并保存上传信息
-                const updatedMetadata = {
-                    ...chunkMetadata,
-                    status: 'completed',
-                    uploadResult: uploadResult,
-                    completedTime: Date.now()
-                };
-
-                // 只保存metadata，不保存原始数据，设置过期时间
-                await db.put(chunkKey, '', {
-                    metadata: updatedMetadata,
-                    expirationTtl: 3600 // 1小时过期
-                });
-
-                console.log(`Chunk ${chunkIndex} uploaded successfully to ${uploadChannel}`);
-
-                break;
-            } else if (retry === MAX_RETRIES - 1) {
-                // 最后一次上传失败，标记为失败状态并保留原始数据以便重试
-                const failedMetadata = {
-                    ...chunkMetadata,
-                    status: 'failed',
-                    error: uploadResult ? uploadResult.error : 'Unknown error',
-                    failedTime: Date.now()
-                };
-
-                // 保留原始数据以便重试（D1模式下不保存二进制数据，避免SQLITE_TOOBIG）
-                const { usingD1: isD1 } = checkDatabaseConfig(env);
-                await db.put(chunkKey, isD1 ? '' : chunkData, {
-                    metadata: failedMetadata,
-                    expirationTtl: 3600 // 1小时过期
-                });
-
-                console.warn(`Chunk ${chunkIndex} upload failed: ${failedMetadata.error}`);
-            }
-        }
-
-    } catch (error) {
-        console.error(`Error uploading chunk ${chunkIndex}:`, error);
-
-        // 发生异常时，确保保留原始数据并标记为失败
-        try {
-            const { usingD1: isD1 } = checkDatabaseConfig(env);
-            const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
-            if (chunkRecord && chunkRecord.metadata) {
-                const errorMetadata = {
-                    ...chunkRecord.metadata,
-                    status: 'failed',
-                    error: error.message,
-                    failedTime: Date.now()
-                };
-
-                // D1模式下不保存二进制数据，避免SQLITE_TOOBIG
-                await db.put(chunkKey, isD1 ? '' : chunkRecord.value, {
-                    metadata: errorMetadata,
-                    expirationTtl: 3600 // 1小时过期
-                });
-            }
-        } catch (metaError) {
-            console.error('Failed to save error metadata:', metaError);
-        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
     }
+    throw new Error('Multipart upload not initialized after waiting');
 }
 
 // 上传单个分块到R2 (Multipart Upload)
@@ -377,60 +282,15 @@ async function uploadSingleChunkToR2Multipart(context, chunkData, chunkIndex, to
         }
 
         const R2DataBase = env.img_r2;
-        const multipartKey = `multipart_${uploadId}`;
-
-        let finalFileId;
-
-        // 如果是第一个分块，生成并保存 finalFileId
-        if (chunkIndex === 0) {
-            finalFileId = await buildUniqueFileId(context, originalFileName, originalFileType);
-
-            const multipartUpload = await R2DataBase.createMultipartUpload(finalFileId, {
+        const multipartInfo = await getMultipartInfo(db, uploadId, chunkIndex, async () => {
+            const key = await buildUniqueFileId(context, originalFileName, originalFileType);
+            const upload = await R2DataBase.createMultipartUpload(key, {
                 httpMetadata: { contentType: originalFileType },
             });
-            const multipartInfo = {
-                uploadId: multipartUpload.uploadId,
-                key: finalFileId
-            };
+            return { uploadId: upload.uploadId, key };
+        });
 
-            // 保存multipart info
-            await db.put(multipartKey, JSON.stringify(multipartInfo), {
-                expirationTtl: 3600 // 1小时过期
-            });
-        } else {
-            // 其他分块需要等待第一个分块完成multipart upload初始化
-            let multipartInfoData = null;
-            let retryCount = 0;
-            const maxRetries = 30; // 最多等待60秒
-
-            while (!multipartInfoData && retryCount < maxRetries) {
-                multipartInfoData = await db.get(multipartKey);
-                if (!multipartInfoData) {
-                    // 等待2秒后重试
-                    await new Promise(resolve => setTimeout(resolve, 2000));
-                    retryCount++;
-                    console.log(`R2 chunk ${chunkIndex} waiting for multipart initialization... (${retryCount}/${maxRetries})`);
-                }
-            }
-
-            if (!multipartInfoData) {
-                return { success: false, error: 'Multipart upload not initialized after waiting' };
-            }
-
-            const multipartInfo = JSON.parse(multipartInfoData);
-            finalFileId = multipartInfo.key;
-        }
-
-        // 获取multipart info
-        const multipartInfoData = await db.get(multipartKey);
-        if (!multipartInfoData) {
-            return { success: false, error: 'Multipart upload not initialized' };
-        }
-
-        const multipartInfo = JSON.parse(multipartInfoData);
-
-        // 上传分块
-        const multipartUpload = R2DataBase.resumeMultipartUpload(finalFileId, multipartInfo.uploadId);
+        const multipartUpload = R2DataBase.resumeMultipartUpload(multipartInfo.key, multipartInfo.uploadId);
         const uploadedPart = await multipartUpload.uploadPart(chunkIndex + 1, chunkData);
 
         if (!uploadedPart || !uploadedPart.etag) {
@@ -444,7 +304,7 @@ async function uploadSingleChunkToR2Multipart(context, chunkData, chunkIndex, to
             size: chunkData.byteLength,
             uploadTime: Date.now(),
             multipartUploadId: multipartInfo.uploadId,
-            key: finalFileId
+            key: multipartInfo.key
         };
 
     } catch (error) {
@@ -457,24 +317,11 @@ async function uploadSingleChunkToR2Multipart(context, chunkData, chunkIndex, to
 
 // 上传单个分块到S3 (Multipart Upload)
 async function uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType) {
-    const { env, uploadConfig, specifiedChannelName } = context;
+    const { env } = context;
     const db = getDatabase(env);
 
     try {
-        const s3Settings = uploadConfig.s3;
-        const s3Channels = s3Settings.channels;
-        
-        // 优先使用指定的渠道名称
-        let s3Channel;
-        if (specifiedChannelName) {
-            s3Channel = s3Channels.find(ch => ch.name === specifiedChannelName);
-        }
-        if (!s3Channel) {
-            s3Channel = selectConsistentChannel(s3Channels, uploadId, s3Settings.loadBalance.enabled);
-        }
-
-        console.log(`Uploading S3 chunk ${chunkIndex} for uploadId: ${uploadId}, selected channel: ${s3Channel.name || 'default'}`);
-
+        const s3Channel = multipartS3Channel(context, uploadId);
         if (!s3Channel) {
             return { success: false, error: 'No S3 channel provided' };
         }
@@ -483,66 +330,20 @@ async function uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, to
 
         const s3Client = createS3Client(s3Channel);
 
-        const multipartKey = `multipart_${uploadId}`;
-
-
-        let finalFileId;
-
-        // 如果是第一个分块，生成并保存 finalFileId
-        if (chunkIndex === 0) {
-            finalFileId = await buildUniqueFileId(context, originalFileName, originalFileType);
-
-            const createResponse = await s3Client.send(new CreateMultipartUploadCommand({
+        const multipartInfo = await getMultipartInfo(db, uploadId, chunkIndex, async () => {
+            const key = await buildUniqueFileId(context, originalFileName, originalFileType);
+            const upload = await s3Client.send(new CreateMultipartUploadCommand({
                 Bucket: bucketName,
-                Key: finalFileId,
+                Key: key,
                 ContentType: originalFileType || 'application/octet-stream'
             }));
-
-            const multipartInfo = {
-                uploadId: createResponse.UploadId,
-                key: finalFileId
-            };
-
-            // 保存multipart info
-            await db.put(multipartKey, JSON.stringify(multipartInfo), {
-                expirationTtl: 3600 // 1小时过期
-            });
-        } else {
-            // 其他分块需要等待第一个分块完成multipart upload初始化
-            let multipartInfoData = null;
-            let retryCount = 0;
-            const maxRetries = 30; // 最多等待60秒
-
-            while (!multipartInfoData && retryCount < maxRetries) {
-                multipartInfoData = await db.get(multipartKey);
-                if (!multipartInfoData) {
-                    // 等待2秒后重试
-                    await new Promise(resolve => setTimeout(resolve, 2000));
-                    retryCount++;
-                    console.log(`S3 chunk ${chunkIndex} waiting for multipart initialization... (${retryCount}/${maxRetries})`);
-                }
-            }
-
-            if (!multipartInfoData) {
-                return { success: false, error: 'Multipart upload not initialized after waiting' };
-            }
-
-            const multipartInfo = JSON.parse(multipartInfoData);
-            finalFileId = multipartInfo.key;
-        }
-
-        // 获取multipart info
-        const multipartInfoData = await db.get(multipartKey);
-        if (!multipartInfoData) {
-            return { success: false, error: 'Multipart upload not initialized' };
-        }
-
-        const multipartInfo = JSON.parse(multipartInfoData);
+            return { uploadId: upload.UploadId, key };
+        });
 
         // 上传分块
         const uploadResponse = await s3Client.send(new UploadPartCommand({
             Bucket: bucketName,
-            Key: finalFileId,
+            Key: multipartInfo.key,
             PartNumber: chunkIndex + 1,
             UploadId: multipartInfo.uploadId,
             Body: new Uint8Array(chunkData)
@@ -560,7 +361,7 @@ async function uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, to
             uploadTime: Date.now(),
             s3Channel: s3Channel.name,
             multipartUploadId: multipartInfo.uploadId,
-            key: finalFileId
+            key: multipartInfo.key
         };
 
     } catch (error) {
@@ -745,225 +546,59 @@ async function uploadChunkToDiscordWithRetry(botToken, channelId, chunkBlob, chu
 
 /* ======== 分块合并时与上传相关的工具函数 ======= */
 
-// 重传失败的分块
-// 并发重试失败的分块
-export async function retryFailedChunks(context, failedChunks, uploadChannel, options = {}) {
-    const {
-        maxRetries = 5,
-        retryTimeout = 60000, // 60秒重试超时
-        maxConcurrency = 3, // 最大并发数
-        batchSize = 6 // 每批处理的分块数
-    } = options;
-
-    if (!failedChunks || failedChunks.length === 0) {
-        console.log('No failed chunks to retry');
-        return { success: true, results: [] };
-    }
-
-    console.log(`Starting concurrent retry for ${failedChunks.length} failed chunks with max concurrency: ${maxConcurrency}`);
-
-    const results = [];
-    const chunksToRetry = failedChunks.filter(chunk =>
-        chunk.hasData &&
-        chunk.status !== 'uploading' &&
-        chunk.status !== 'completed'
-    );
-
-    if (chunksToRetry.length === 0) {
-        console.log('No chunks need retry (all are either uploading, completed, or have no data)');
-        return { success: true, results: [] };
-    }
-
-    // 分批处理以控制并发
-    for (let i = 0; i < chunksToRetry.length; i += batchSize) {
-        const batch = chunksToRetry.slice(i, i + batchSize);
-        console.log(`Processing batch ${Math.floor(i / batchSize) + 1}: chunks ${batch.map(c => c.index).join(', ')}`);
-
-        // 创建并发控制的重试任务
-        const retryTasks = batch.map(async (chunk) => {
-            return retrySingleChunk(context, chunk, uploadChannel, maxRetries, retryTimeout);
-        });
-
-        // 限制并发数量
-        const batchResults = [];
-        for (let j = 0; j < retryTasks.length; j += maxConcurrency) {
-            const concurrentTasks = retryTasks.slice(j, j + maxConcurrency);
-            const concurrentResults = await Promise.allSettled(concurrentTasks);
-
-            for (const result of concurrentResults) {
-                if (result.status === 'fulfilled') {
-                    batchResults.push(result.value);
-                } else {
-                    console.error('Retry task failed:', result.reason);
-                    batchResults.push({
-                        success: false,
-                        chunk: null,
-                        error: result.reason?.message || 'Task failed',
-                        reason: 'task_error'
-                    });
-                }
-            }
-        }
-
-        results.push(...batchResults);
-
-        // 批次间稍作延迟
-        if (i + batchSize < chunksToRetry.length) {
-            await new Promise(resolve => setTimeout(resolve, 500));
-        }
-    }
-
-    // 统计结果
-    const successCount = results.filter(r => r.success).length;
-    const failureCount = results.filter(r => !r.success).length;
-
-    console.log(`Retry completed: ${successCount} successful, ${failureCount} failed out of ${results.length} chunks`);
-
-    // 记录失败的分块信息
-    const failedResults = results.filter(r => !r.success);
-    if (failedResults.length > 0) {
-        console.warn('Failed chunks:', failedResults.map(r => ({
-            index: r.chunk?.index,
-            reason: r.reason,
-            error: r.error
-        })));
-    }
-
-    return {
-        success: failureCount === 0,
-        results,
-        summary: {
-            total: results.length,
-            successful: successCount,
-            failed: failureCount,
-            failedChunks: failedResults.map(r => r.chunk?.index).filter(Boolean)
-        }
-    };
+function chunkKeyFor(uploadId, index) {
+    return `chunk_${uploadId}_${String(index).padStart(3, '0')}`;
 }
 
-// 重试单个失败的分块
-async function retrySingleChunk(context, chunk, uploadChannel, maxRetries = 5, retryTimeout = 60000) {
-    const { env } = context;
-    const db = getDatabase(env);
-
-    let retryCount = 0;
-    let lastError = null;
-
-    try {
-        const chunkRecord = await db.getWithMetadata(chunk.key, { type: 'arrayBuffer' });
-        if (!chunkRecord || !chunkRecord.value) {
-            console.error(`Chunk ${chunk.index} data missing for retry`);
-            return { success: false, chunk, reason: 'data_missing', error: 'Chunk data not found' };
+// 列表已包含元数据，无需逐个读回分块内容。
+export async function listUploadChunks(db, uploadId, totalChunks) {
+    const chunks = [];
+    let cursor;
+    do {
+        const page = await db.list({ prefix: `chunk_${uploadId}_`, cursor, limit: 500 });
+        for (const { name, metadata } of page.keys) {
+            const index = metadata?.chunkIndex;
+            if (metadata?.uploadId !== uploadId || !Number.isInteger(index) || index < 0 || index >= totalChunks ||
+                name !== chunkKeyFor(uploadId, index)) continue;
+            chunks.push({ key: name, index, status: metadata.status, uploadResult: metadata.uploadResult });
         }
-
-        const chunkData = chunkRecord.value;
-        const originalFileName = chunkRecord.metadata?.originalFileName || 'unknown';
-        const originalFileType = resolveFileType(originalFileName, chunkRecord.metadata?.originalFileType);
-        const uploadId = chunkRecord.metadata?.uploadId;
-        const totalChunks = chunkRecord.metadata?.totalChunks || 1;
-
-        // 更新重试状态
-        const { usingD1: isD1 } = checkDatabaseConfig(env);
-        const retryMetadata = {
-            ...chunkRecord.metadata,
-            status: 'retrying',
-        };
-
-        await db.put(chunk.key, isD1 ? '' : chunkData, {
-            metadata: retryMetadata,
-            expirationTtl: 3600
-        });
-
-        while (retryCount < maxRetries) {
-            // 根据渠道重新上传，添加超时保护
-            const retryPromise = (async () => {
-                if (uploadChannel === 'cfr2') {
-                    return await uploadSingleChunkToR2Multipart(context, chunkData, chunk.index, totalChunks, uploadId, originalFileName, originalFileType);
-                } else if (uploadChannel === 's3') {
-                    return await uploadSingleChunkToS3Multipart(context, chunkData, chunk.index, totalChunks, uploadId, originalFileName, originalFileType);
-                } else if (uploadChannel === 'telegram') {
-                    return await uploadSingleChunkToTelegram(context, chunkData, chunk.index, totalChunks, uploadId, originalFileName, originalFileType);
-                } else if (uploadChannel === 'discord') {
-                    return await uploadSingleChunkToDiscord(context, chunkData, chunk.index, totalChunks, uploadId, originalFileName, originalFileType);
-                }
-                return null;
-            })();
-
-            const timeoutPromise = new Promise((resolve) => {
-                setTimeout(() => resolve({
-                    success: false,
-                    error: 'Retry timeout'
-                }), retryTimeout);
-            });
-
-            const uploadResult = await Promise.race([retryPromise, timeoutPromise]);
-
-            if (uploadResult && uploadResult.success) {
-                // 更新状态为成功
-                const updatedMetadata = {
-                    ...chunkRecord.metadata,
-                    status: 'completed',
-                    uploadResult: uploadResult,
-                    retryCount: retryCount + 1,
-                    completedTime: Date.now()
-                };
-
-                // 删除原始数据，只保留上传结果，设置过期时间
-                await db.put(chunk.key, '', {
-                    metadata: updatedMetadata,
-                    expirationTtl: 3600 // 1小时过期
-                });
-
-                console.log(`Chunk ${chunk.index} retry successful after ${retryCount + 1} attempts`);
-                return { success: true, chunk, retryCount: retryCount + 1 };
-            } else if (retryCount === maxRetries - 1) {
-                throw new Error(uploadResult?.error || 'Unknown retry error');
-            }
-
-            retryCount++;
-            lastError = uploadResult?.error || 'Unknown error';
-            console.warn(`Chunk ${chunk.index} retry ${retryCount} failed: ${lastError}`);
-        }
-    } catch (error) {
-        lastError = error;
-        const isTimeout = error.message === 'Retry timeout';
-        console.warn(`Chunk ${chunk.index} retry ${retryCount} ${isTimeout ? 'timed out' : 'failed'}: ${error.message}`);
-
-        // 更新重试失败状态
-        try {
-            const { usingD1: isD1Retry } = checkDatabaseConfig(env);
-            const chunkRecord = await db.getWithMetadata(chunk.key, { type: 'arrayBuffer' });
-            if (chunkRecord) {
-                const failedRetryMetadata = {
-                    ...chunkRecord.metadata,
-                    status: isTimeout ? 'retry_timeout' : 'retry_failed'
-                };
-
-                // D1模式下不保存二进制数据，避免SQLITE_TOOBIG
-                await db.put(chunk.key, isD1Retry ? '' : chunkRecord.value, {
-                    metadata: failedRetryMetadata,
-                    expirationTtl: 3600
-                });
-            }
-        } catch (metaError) {
-            console.error(`Failed to update retry error metadata for chunk ${chunk.index}:`, metaError);
-        }
-
-        if (retryCount < maxRetries) {
-            // 指数退避延迟
-            const delay = Math.min(1000 * Math.pow(2, retryCount - 1), 10000);
-            await new Promise(resolve => setTimeout(resolve, delay));
-        }
-    }
-
-    console.error(`Chunk ${chunk.index} failed after ${maxRetries} retry attempts`);
-    return { success: false, chunk, retryCount, error: lastError?.message || 'Max retries exceeded' };
+        cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    return chunks;
 }
 
+export async function retryFailedChunks(context, db, chunks, uploadId, totalChunks) {
+    if (!db.storesChunkData) return;
+    // KV 列表可能还没同步最近的写入。只补查少量缺项，避免按请求中的总数无限读取。
+    const pending = chunks.filter(chunk => chunk.status !== 'completed');
+    if (chunks.length < totalChunks && totalChunks - chunks.length <= 20) {
+        const listed = new Set(chunks.map(chunk => chunk.index));
+        for (let index = 0; index < totalChunks; index++) {
+            if (!listed.has(index)) pending.push({ index, key: chunkKeyFor(uploadId, index), status: 'missing' });
+        }
+    }
+    await mapConcurrent(pending, 3, async chunk => {
+        const record = await db.getWithMetadata(chunk.key, { type: 'arrayBuffer' });
+        if (record?.metadata?.uploadId !== uploadId || record.metadata.chunkIndex !== chunk.index) return;
+        const { metadata, value } = record;
+        if (chunk.status === 'missing') chunks.push(chunk);
+        chunk.status = metadata.status;
+        chunk.uploadResult = metadata.uploadResult;
+        const timedOut = metadata.status === 'uploading' && Date.now() > metadata.timeoutThreshold;
+        if (!timedOut && metadata.status !== 'failed' && metadata.status !== 'timeout') return;
+        if (!value?.byteLength) return;
+
+        const result = await uploadChunkToStorageWithTimeout(context, db, chunk.key, value, metadata, 5, 60000);
+        if (result) {
+            chunk.status = 'completed';
+            chunk.uploadResult = result;
+        }
+    });
+}
 
 // 清理失败的multipart upload
-export async function cleanupFailedMultipartUploads(context, uploadId, uploadChannel) {
-    const { env, uploadConfig } = context;
+async function cleanupFailedMultipartUploads(context, uploadId, uploadChannel) {
+    const { env } = context;
     const db = getDatabase(env);
 
     try {
@@ -984,19 +619,7 @@ export async function cleanupFailedMultipartUploads(context, uploadId, uploadCha
 
         } else if (uploadChannel === 's3') {
             // 清理S3 multipart upload
-            const s3Settings = uploadConfig.s3;
-            const s3Channels = s3Settings.channels;
-            
-            // 优先使用指定的渠道名称
-            let s3Channel;
-            const specifiedChannelName = context.specifiedChannelName;
-            if (specifiedChannelName) {
-                s3Channel = s3Channels.find(ch => ch.name === specifiedChannelName);
-            }
-            if (!s3Channel) {
-                s3Channel = selectConsistentChannel(s3Channels, uploadId, s3Settings.loadBalance.enabled);
-            }
-
+            const s3Channel = multipartS3Channel(context, uploadId);
             if (s3Channel) {
                 const { bucketName } = s3Channel;
 
@@ -1010,8 +633,6 @@ export async function cleanupFailedMultipartUploads(context, uploadId, uploadCha
             }
         }
 
-        // 清理multipart info
-        await db.delete(multipartKey);
         console.log(`Cleaned up failed multipart upload for ${uploadId}`);
 
     } catch (error) {
@@ -1020,168 +641,28 @@ export async function cleanupFailedMultipartUploads(context, uploadId, uploadCha
 }
 
 
-// 检查分块上传状态
-export async function checkChunkUploadStatuses(env, uploadId, totalChunks) {
-    const chunkStatuses = [];
-    const currentTime = Date.now();
-
-    const db = getDatabase(env);
-
-    for (let i = 0; i < totalChunks; i++) {
-        const chunkKey = `chunk_${uploadId}_${i.toString().padStart(3, '0')}`;
-        try {
-            const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
-            if (chunkRecord && chunkRecord.metadata) {
-                let status = chunkRecord.metadata.status || 'unknown';
-
-                // 检查上传超时：如果状态是 uploading 但超过了超时阈值，标记为超时
-                if (status === 'uploading' && chunkRecord.metadata.timeoutThreshold && currentTime > chunkRecord.metadata.timeoutThreshold) {
-                    status = 'timeout';
-
-                    // 更新状态为超时
-                    const { usingD1: isD1Status } = checkDatabaseConfig(env);
-                    const timeoutMetadata = {
-                        ...chunkRecord.metadata,
-                        status: 'timeout',
-                        error: 'Upload timeout detected',
-                        timeoutDetectedTime: currentTime
-                    };
-
-                    // D1模式下不保存二进制数据，避免SQLITE_TOOBIG
-                    await db.put(chunkKey, isD1Status ? '' : chunkRecord.value, {
-                        metadata: timeoutMetadata,
-                        expirationTtl: 3600
-                    }).catch(err => console.warn(`Failed to update timeout status for chunk ${i}:`, err));
-                }
-
-                let hasData = false;
-                if (status === 'completed') {
-                    // 已完成的分块，不存储原始数据
-                    hasData = false;
-                } else if (status === 'uploading' || status === 'failed' || status === 'timeout') {
-                    // 正在上传、失败或超时的分块通过原始数据判断
-                    hasData = (chunkRecord.value && chunkRecord.value.byteLength > 0);
-                } else {
-                    // 其他状态也检查是否有数据
-                    hasData = (chunkRecord.value && chunkRecord.value.byteLength > 0);
-                }
-
-                chunkStatuses.push({
-                    index: i,
-                    key: chunkKey,
-                    status: status,
-                    uploadResult: chunkRecord.metadata.uploadResult,
-                    error: chunkRecord.metadata.error,
-                    hasData: hasData,
-                    chunkSize: chunkRecord.metadata.chunkSize,
-                    uploadTime: chunkRecord.metadata.uploadTime,
-                    uploadStartTime: chunkRecord.metadata.uploadStartTime,
-                    timeoutThreshold: chunkRecord.metadata.timeoutThreshold,
-                    uploadChannel: chunkRecord.metadata.uploadChannel,
-                    isTimeout: status === 'timeout'
-                });
-            } else {
-                chunkStatuses.push({
-                    index: i,
-                    key: chunkKey,
-                    status: 'missing',
-                    hasData: false
-                });
-            }
-        } catch (error) {
-            chunkStatuses.push({
-                index: i,
-                key: chunkKey,
-                status: 'error',
-                error: error.message,
-                hasData: false
-            });
-        }
+// 失败时先中止存储端上传，再删除本地的 multipart 信息。
+export async function cleanupUpload(context, uploadId, chunks, failedChannel) {
+    const db = getDatabase(context.env);
+    if (failedChannel === 'cfr2' || failedChannel === 's3') {
+        await cleanupFailedMultipartUploads(context, uploadId, failedChannel);
     }
-
-    return chunkStatuses;
+    await Promise.all([
+        db.deleteUploadChunks(chunks.map(chunk => chunk.key)),
+        db.delete(`multipart_${uploadId}`),
+        db.delete(`upload_session_${uploadId}`),
+    ]);
 }
 
-
-// 清理临时分块数据
-export async function cleanupChunkData(env, uploadId, totalChunks) {
-    try {
-        const db = getDatabase(env);
-
-        for (let i = 0; i < totalChunks; i++) {
-            const chunkKey = `chunk_${uploadId}_${i.toString().padStart(3, '0')}`;
-
-            // 删除数据库中的分块记录
-            await db.delete(chunkKey);
-        }
-
-        // 清理multipart info（如果存在）
-        const multipartKey = `multipart_${uploadId}`;
-        await db.delete(multipartKey);
-
-    } catch (cleanupError) {
-        console.warn('Failed to cleanup chunk data:', cleanupError);
-    }
+async function forceCleanupUpload(context, uploadId, totalChunks) {
+    const db = getDatabase(context.env);
+    const session = JSON.parse(await db.get(`upload_session_${uploadId}`));
+    const channel = session ? bindChunkChannel(context, session) : 'cfr2';
+    const chunks = await listUploadChunks(db, uploadId, session?.totalChunks ?? totalChunks);
+    await cleanupUpload(context, uploadId, chunks, channel);
 }
 
-// 清理上传会话
-export async function cleanupUploadSession(env, uploadId) {
-    try {
-        const db = getDatabase(env);
-
-        const sessionKey = `upload_session_${uploadId}`;
-        await db.delete(sessionKey);
-        console.log(`Cleaned up upload session for ${uploadId}`);
-    } catch (cleanupError) {
-        console.warn('Failed to cleanup upload session:', cleanupError);
-    }
-}
-
-// 强制清理所有相关数据（用于彻底清理失败的上传）
-export async function forceCleanupUpload(context, uploadId, totalChunks) {
-    const { env } = context;
-    const db = getDatabase(env);
-
-    try {
-        // 读取 session 信息
-        const sessionKey = `upload_session_${uploadId}`;
-        const sessionRecord = await db.get(sessionKey);
-        const uploadChannel = sessionRecord ? JSON.parse(sessionRecord).uploadChannel : 'cfr2'; // 默认使用 cfr2
-
-        // 清理 multipart upload信息
-        await cleanupFailedMultipartUploads(context, uploadId, uploadChannel);
-
-        const cleanupPromises = [];
-
-        // 清理所有分块
-        for (let i = 0; i < totalChunks; i++) {
-            const chunkKey = `chunk_${uploadId}_${i.toString().padStart(3, '0')}`;
-            cleanupPromises.push(db.delete(chunkKey).catch(err =>
-                console.warn(`Failed to delete chunk ${i}:`, err)
-            ));
-        }
-
-        // 清理相关的键
-        const keysToCleanup = [
-            `upload_session_${uploadId}`,
-            `multipart_${uploadId}`
-        ];
-
-        keysToCleanup.forEach(key => {
-            cleanupPromises.push(db.delete(key).catch(err =>
-                console.warn(`Failed to delete key ${key}:`, err)
-            ));
-        });
-
-        await Promise.allSettled(cleanupPromises);
-        console.log(`Force cleanup completed for ${uploadId}`);
-
-    } catch (cleanupError) {
-        console.warn('Failed to force cleanup upload:', cleanupError);
-    }
-}
-
-/* ======= 单个大文件大文件分块上传到Telegram ======= */
+/* ======= 单个大文件分块上传到 Telegram ======= */
 export async function uploadLargeFileToTelegram(context, file, fullId, metadata, fileName, fileType, returnLink, tgBotToken, tgChatId, tgChannel) {
     const { env, waitUntil } = context;
     const db = getDatabase(env);

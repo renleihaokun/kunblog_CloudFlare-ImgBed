@@ -36,6 +36,7 @@ import * as apiManageCusConfigWhiteip from '../../functions/api/manage/cusConfig
 import * as apiManageDedupScan from '../../functions/api/manage/dedup/scan.js';
 import * as apiManageDeleteBatch from '../../functions/api/manage/delete/batch.js';
 import * as apiManageSysConfigAi from '../../functions/api/manage/sysConfig/ai.js';
+import * as apiManageSysConfigHuggingface from '../../functions/api/manage/sysConfig/huggingface.js';
 import * as apiManageSysConfigOthers from '../../functions/api/manage/sysConfig/others.js';
 import * as apiManageSysConfigPage from '../../functions/api/manage/sysConfig/page.js';
 import * as apiManageSysConfigSecurity from '../../functions/api/manage/sysConfig/security.js';
@@ -77,7 +78,7 @@ import * as fileCatchAll from '../../functions/file/[[path]].js';
 import { maybeServeFromCache } from './workerCache.js';
 import { injectAssetCdnHtml } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
-import { runExpiryCleanupJob } from '../../functions/utils/fileExpiryService.js';
+import { runMaintenanceJob } from '../../functions/utils/maintenanceService.js';
 
 // ==================== 自动生成的路由表 ====================
 
@@ -101,6 +102,7 @@ const routes = [
     { path: '/api/manage/dedup/scan', module: apiManageDedupScan, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/delete/batch', module: apiManageDeleteBatch, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/sysConfig/ai', module: apiManageSysConfigAi, middlewares: [mw_root, mw_api, mw_api_manage] },
+    { path: '/api/manage/sysConfig/huggingface', module: apiManageSysConfigHuggingface, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/sysConfig/others', module: apiManageSysConfigOthers, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/sysConfig/page', module: apiManageSysConfigPage, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/sysConfig/security', module: apiManageSysConfigSecurity, middlewares: [mw_root, mw_api, mw_api_manage] },
@@ -274,11 +276,10 @@ export default {
         return withProjectHeaders(response);
     },
 
-    // 文件有效期清理：仅在部署时配置了 EXPIRY_CLEANUP_CRON 后由 Cron Trigger 触发
-    // 后台入口不经过 functions/_middleware.js，由 runExpiryCleanupJob 显式标记平台
+    // 使用同一个 Cron Trigger 清理到期文件并维护 KV 索引。
     async scheduled(controller, env, ctx) {
-        ctx.waitUntil(runExpiryCleanupJob(env, 'worker', ctx.waitUntil.bind(ctx)).then(result => {
-            console.log(`Expired files cleanup: ${JSON.stringify(result)}`);
+        ctx.waitUntil(runMaintenanceJob(env, 'worker').then(result => {
+            console.log(`Scheduled maintenance: ${JSON.stringify(result)}`);
         }));
     },
 };
