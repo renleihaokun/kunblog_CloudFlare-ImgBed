@@ -6,8 +6,10 @@ import { extractDirectory, queryIndexFiles } from '../queryIndexFiles.js';
 import {
     normalizeChannel, incrementStat, createUploadTrendAccumulator, addUploadTrendPoint, finalizeUploadTrend
 } from '../uploadTrend.js';
-import { META_KEY, listRecords, mapLimited, newestFirst } from './snapshot.js';
+import { META_KEY, listRecords, mapLimited, newestFirst, readUsage } from './snapshot.js';
 import { KVFileIndex } from './fileIndex.js';
+
+const INITIAL_USAGE_KEY = 'manage@index@initialUsage';
 
 export class KVAdapter {
     #kv;
@@ -50,16 +52,24 @@ export class KVAdapter {
     async getFileStats(options = {}) {
         const result = await this.index.merge();
         let index = result.index;
-        if (result.more) {
-            const files = await listRecords(this);
-            files.sort(newestFirst);
-            index = { files, totalCount: files.length, lastUpdated: Date.now() };
-        } else if (!result.success) {
+        if (!result.success) {
+            // 上传后，索引清单、分块和操作日志可能先后可见。回查文件记录只用于本次统计，不覆盖索引。
             const { totalCount, lastUpdated } = result.metadata || {};
-            if (Number.isSafeInteger(totalCount) && totalCount > 0) {
-                return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
+            let files;
+            try {
+                files = await listRecords(this);
+            } catch (error) {
+                console.error('Failed to list file records for statistics:', error);
             }
-            return { success: false, error: 'Index unavailable' };
+            // 索引读取异常时，不能用空列表把已知的文件总数覆盖为 0。
+            if (!files || (!files.length && !result.more && !result.conflict)) {
+                if (Number.isSafeInteger(totalCount) && totalCount > 0) {
+                    return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
+                }
+                return { success: false, error: 'Index unavailable' };
+            }
+            files.sort(newestFirst);
+            index = { files, totalCount: files.length, lastUpdated: lastUpdated ?? Date.now() };
         }
         const publicRecord = file => file && { id: file.id, metadata: stripSensitiveMetadata(file.metadata) };
         // 统计各渠道文件数量
@@ -104,11 +114,14 @@ export class KVAdapter {
     }
 
     async getFileMeta({ refresh = false } = {}) {
+        let meta = JSON.parse(await this.get(META_KEY));
         if (refresh) {
-            const result = await this.index.rebuild();
-            return result.success ? { success: true, ...result.metadata } : result;
+            const usage = await readUsage(this, meta);
+            // 首次启用容量限制时可能还没有索引，供后续上传检查阈值。正常索引建立后优先使用其统计。
+            if (!meta) await this.put(INITIAL_USAGE_KEY, JSON.stringify(usage));
+            return { success: true, ...usage };
         }
-        const meta = JSON.parse(await this.get(META_KEY));
+        if (!meta) meta = JSON.parse(await this.get(INITIAL_USAGE_KEY));
         if (!meta) return { success: false, error: 'Index unavailable' };
         const { totalCount, totalSizeMB, channelStats, lastUpdated } = meta;
         return { success: true, totalCount, totalSizeMB, channelStats, lastUpdated };

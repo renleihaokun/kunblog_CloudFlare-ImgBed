@@ -1,0 +1,59 @@
+name: Deploy to EdgeOne Makers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      project_name:
+        description: 'Makers Project Name'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-edgeone
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # 未配置令牌时跳过自动部署，手动运行时报告缺少的配置。
+      SHOULD_DEPLOY: ${{ github.event_name == 'workflow_dispatch' || secrets.EDGEONE_API_TOKEN != '' }}
+    steps:
+      - name: Skip unconfigured deployment
+        if: env.SHOULD_DEPLOY != 'true'
+        run: echo "EDGEONE_API_TOKEN not configured, skipping Makers deployment"
+      - uses: actions/checkout@v6
+        if: env.SHOULD_DEPLOY == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        if: env.SHOULD_DEPLOY == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install build dependencies
+        if: env.SHOULD_DEPLOY == 'true'
+        run: npm ci --workspace=@cloudflare-imgbed/common --workspace=@cloudflare-imgbed/edgeone --omit=dev
+      - name: Prepare database and deploy to EdgeOne Makers
+        if: env.SHOULD_DEPLOY == 'true'
+        env:
+          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+          EDGEONE_PROJECT_NAME: ${{ inputs.project_name || secrets.EDGEONE_PROJECT_NAME }}
+          EDGEONE_AREA: ${{ secrets.EDGEONE_AREA }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          DB_PROVIDER: ${{ secrets.DB_PROVIDER }}
+          MAINTENANCE_CRON: ${{ secrets.MAINTENANCE_CRON }}
+          EDGEONE_VARS: ${{ secrets.EDGEONE_VARS }}
+        run: |
+          : "${EDGEONE_API_TOKEN:?Set EDGEONE_API_TOKEN in repository secrets}"
+          npm run deploy:edgeone
