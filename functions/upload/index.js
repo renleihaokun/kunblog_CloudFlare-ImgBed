@@ -1,9 +1,10 @@
+import { FileDatabaseError, fileDatabaseOperation } from '../utils/database/errors.js';
 import { hfBucketAsS3 } from '../utils/storage/storageRouting.js';
 import { createS3Client } from '../utils/storage/s3Client.js';
 import { userAuthCheck, UnauthorizedResponse } from "../utils/auth/userAuth";
 import { fetchUploadConfig, fetchSecurityConfig, fetchPageConfig } from "../utils/sysConfig";
 import {
-    createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getUploadIpMetadata, resolveFileExt,
+    createResponse, createUploadResponse, saveUploadRecord, uploadDatabaseError, checkUploadFormat, getUploadIp, getUploadIpMetadata, resolveFileExt,
     moderateContent, purgeCDNCache, isBlockedUploadIp, buildUniqueFileId, endUpload, getImageDimensions,
     sanitizeUploadFolder, selectUploadChannel
 } from "./uploadTools";
@@ -19,8 +20,17 @@ import { getDatabase } from '../utils/databaseAdapter.js';
 import { resolveUploadExpiry } from '../utils/fileExpiryService.js';
 
 
-export async function onRequest(context) {  // Contents of context object
-    const { request, env, params, waitUntil, next, data } = context;
+export async function onRequest(context) {
+    try {
+        return await handleUpload(context);
+    } catch (error) {
+        if (error instanceof FileDatabaseError) return uploadDatabaseError(error);
+        throw error;
+    }
+}
+
+async function handleUpload(context) {
+    const { request, env, data } = context;
 
     // 解析请求的URL，存入 context
     const url = new URL(request.url);
@@ -43,7 +53,8 @@ export async function onRequest(context) {  // Contents of context object
     const initChunked = url.searchParams.get('initChunked') === 'true';
     context.securityConfig = data?.securityConfig ?? await fetchSecurityConfig(env);
     const needsQuota = !cleanupRequest && (!initChunked || url.searchParams.get('uploadChannel') === 'huggingface');
-    context.uploadConfig = await fetchUploadConfig(env, needsQuota ? context : null);
+    context.uploadConfig = await fileDatabaseOperation('DATABASE_READ', () =>
+        fetchUploadConfig(env, needsQuota ? context : null, { throwOnError: true }));
 
     if (cleanupRequest) {
         const uploadId = url.searchParams.get('uploadId');
@@ -51,42 +62,34 @@ export async function onRequest(context) {  // Contents of context object
         return await handleCleanupRequest(context, uploadId, totalChunks);
     }
 
-    // 检查是否为初始化分块上传请求
+    // 初始化分块上传时，在读取正文前校验有效期。
     if (initChunked) {
-        // 分块上传在开始前校验有效期参数，避免传完所有分块才在合并时被拒绝
         const expiry = await resolveUploadExpiry(context);
         if (expiry.error) {
             return createResponse(expiry.error, { status: 400 });
         }
-        return await initializeChunkedUpload(context);
     }
 
-    // 检查是否为分块上传
-    const isChunked = url.searchParams.get('chunked') === 'true';
-    const isMerge = url.searchParams.get('merge') === 'true';
-
-    if (isChunked) {
-        if (isMerge) {
-            return await handleChunkMerge(context);
-        } else {
-            return await handleChunkUpload(context);
-        }
+    // 上传入口只读取一次正文，部署端可按运行时提供兼容解析器。
+    try {
+        const form = await (data?.parseUploadForm ? data.parseUploadForm(request) : request.formData());
+        if (form instanceof Response) return form;
+        context.formdata = form;
+    } catch {
+        return createResponse('Error: Invalid upload form', { status: 400 });
     }
 
-    // 处理非分块文件上传
-    return await processFileUpload(context);
+    if (initChunked) return initializeChunkedUpload(context);
+    if (url.searchParams.get('chunked') === 'true') {
+        return url.searchParams.get('merge') === 'true' ? handleChunkMerge(context) : handleChunkUpload(context);
+    }
+    return processFileUpload(context);
 }
 
 
 // 通用文件上传处理函数
-async function processFileUpload(context, formdata = null) {
-    const { request, url } = context;
-
-    // 解析表单数据
-    formdata = formdata || await request.formData();
-
-    // 将 formdata 存储在 context 中
-    context.formdata = formdata;
+async function processFileUpload(context) {
+    const { formdata, url } = context;
 
     // 获得上传渠道类型
     const urlParamUploadChannel = url.searchParams.get('uploadChannel');
@@ -203,7 +206,7 @@ async function processFileUpload(context, formdata = null) {
     const fileExt = resolveFileExt(fileName, fileType);
 
     // 构建文件ID
-    const fullId = await buildUniqueFileId(context, fileName, fileType);
+    const fullId = await fileDatabaseOperation('DATABASE_READ', () => buildUniqueFileId(context, fileName, fileType));
 
     // 获得返回链接格式, default为返回/file/id, full为返回完整链接
     const returnFormat = url.searchParams.get('returnFormat') || 'default';
@@ -220,69 +223,53 @@ async function processFileUpload(context, formdata = null) {
     const urlPrefix = urlPrefixConfig?.value || '';
     context.publicUrl = urlPrefix ? `${urlPrefix.replace(/\/+$/, '')}/${fullId}` : '';
 
-    /* ====================================不同渠道上传======================================= */
-    // 出错是否切换渠道自动重试，默认开启
-    const autoRetry = url.searchParams.get('autoRetry') === 'false' ? false : true;
+    // 只有渠道上传失败才切换渠道。写库失败时文件可能已存在，直接交由入口报告。
+    const uploaders = {
+        CloudflareR2: uploadFileToCloudflareR2,
+        TelegramNew: (ctx, id, info, link) => uploadFileToTelegram(ctx, id, info, fileExt, fileName, fileType, link),
+        S3: uploadFileToS3,
+        HuggingFace: uploadFileToHuggingFace,
+        WebDAV: uploadFileToWebDAV,
+        Discord: uploadFileToDiscord,
+    };
+    if (uploadChannel === 'External') return uploadFileToExternal(context, fullId, metadata, returnLink);
 
-    let err = '';
-    // 上传到不同渠道
-    if (uploadChannel === 'CloudflareR2') {
-        // -------------CloudFlare R2 渠道---------------
-        const res = await uploadFileToCloudflareR2(context, fullId, metadata, returnLink);
-        if (res.status === 200 || !autoRetry) {
-            return res;
-        } else {
-            err = await res.text();
-        }
-    } else if (uploadChannel === 'S3') {
-        // ---------------------S3 渠道------------------
-        const res = await uploadFileToS3(context, fullId, metadata, returnLink);
-        if (res.status === 200 || !autoRetry) {
-            return res;
-        } else {
-            err = await res.text();
-        }
-    } else if (uploadChannel === 'Discord') {
-        // ---------------------Discord 渠道------------------
-        const res = await uploadFileToDiscord(context, fullId, metadata, returnLink);
-        if (res.status === 200 || !autoRetry) {
-            return res;
-        } else {
-            err = await res.text();
-        }
-    } else if (uploadChannel === 'HuggingFace') {
-        // ---------------------HuggingFace 渠道------------------
-        const res = await uploadFileToHuggingFace(context, fullId, metadata, returnLink);
-        if (res.status === 200 || !autoRetry) {
-            return res;
-        } else {
-            err = await res.text();
-        }
-    } else if (uploadChannel === 'WebDAV') {
-        // ---------------------WebDAV 渠道------------------
-        const res = await uploadFileToWebDAV(context, fullId, metadata, returnLink);
-        if (res.status === 200 || !autoRetry) {
-            return res;
-        } else {
-            err = await res.text();
-        }
-    } else if (uploadChannel === 'External') {
-        // --------------------外链渠道----------------------
-        const res = await uploadFileToExternal(context, fullId, metadata, returnLink);
-        return res;
-    } else {
-        // ----------------Telegram New 渠道-------------------
-        const res = await uploadFileToTelegram(context, fullId, metadata, fileExt, fileName, fileType, returnLink);
-        if (res.status === 200 || !autoRetry) {
-            return res;
-        } else {
-            err = await res.text();
+    const autoRetry = url.searchParams.get('autoRetry') !== 'false';
+    const channels = [uploadChannel];
+    if (autoRetry) {
+        channels.push(uploadChannel, ...Object.keys(uploaders).filter(channel => channel !== uploadChannel));
+    }
+    const errors = {};
+    for (const [index, channel] of channels.entries()) {
+        if (index === 1) url.searchParams.set('serverCompress', 'false');
+        const response = await uploaders[channel](context, fullId, { ...metadata }, returnLink);
+        if (response.ok || !autoRetry) return response;
+        const key = index === 1 ? channel + '_retry' : channel;
+        const prefix = index === 1 ? channel + ' retry - ' : channel;
+        errors[key] = 'Error: ' + prefix + await response.text();
+    }
+    return createResponse(JSON.stringify(errors), { status: 500 });
+}
+
+// 通过图床链接审核时，先保存记录供审核服务读取。记录写入之后的错误不能触发渠道重传。
+async function finishUpload(context, fullId, metadata, returnLink, reviewViaSite = false) {
+    const { env, url } = context;
+    const db = getDatabase(env);
+    const changes = await saveUploadRecord(db, fullId, metadata);
+    if (reviewViaSite) {
+        const savedAt = Date.now();
+        const moderateUrl = `https://${url.hostname}/file/${fullId}`;
+        await purgeCDNCache(env, moderateUrl, url);
+        const label = await moderateContent(env, moderateUrl);
+        if (label !== metadata.Label) {
+            const updated = await fileDatabaseOperation('DATABASE_LABEL', () =>
+                db.updateUploadLabel(fullId, metadata, label, savedAt));
+            if (!updated) throw new FileDatabaseError(new Error('File changed during moderation'), 'FILE_CHANGED');
+            metadata.Label = label;
         }
     }
-
-    // 上传失败，开始自动切换渠道重试
-    const res = await tryRetry(err, context, uploadChannel, fullId, metadata, fileExt, fileName, fileType, returnLink);
-    return res;
+    context.waitUntil(endUpload(context, fullId, metadata, changes));
+    return buildUploadResponse(context, returnLink);
 }
 
 // 构建上传成功响应，自动附带 publicUrl（如果已配置）
@@ -299,8 +286,7 @@ function buildUploadResponse(context, returnLink) {
 
 // 上传到Cloudflare R2
 async function uploadFileToCloudflareR2(context, fullId, metadata, returnLink) {
-    const { env, waitUntil, uploadConfig, formdata, specifiedChannelName } = context;
-    const db = getDatabase(env);
+    const { env, uploadConfig, formdata, specifiedChannelName } = context;
 
     // 检查R2数据库是否配置
     if (typeof env.img_r2 == "undefined" || env.img_r2 == null || env.img_r2 == "") {
@@ -338,27 +324,13 @@ async function uploadFileToCloudflareR2(context, fullId, metadata, returnLink) {
     let moderateUrl = `${R2PublicUrl}/${fullId}`;
     metadata.Label = await moderateContent(env, moderateUrl);
 
-    // 写入数据库
-    try {
-        await db.put(fullId, "", {
-            metadata: metadata,
-        });
-    } catch (error) {
-        return createResponse('Error: Failed to write to database', { status: 500 });
-    }
-
-    // 结束上传
-    waitUntil(endUpload(context, fullId, metadata));
-
-    // 成功上传，将文件ID返回给客户端
-    return buildUploadResponse(context, returnLink);
+    return finishUpload(context, fullId, metadata, returnLink);
 }
 
 
 // 上传到 S3（支持自定义端点）
 async function uploadFileToS3(context, fullId, metadata, returnLink, bucket) {
-    const { env, waitUntil, uploadConfig, securityConfig, url, formdata, specifiedChannelName } = context;
-    const db = getDatabase(env);
+    const { uploadConfig, securityConfig, formdata, specifiedChannelName } = context;
     const uploadModerate = securityConfig.upload.moderate;
     const s3Channel = bucket || selectUploadChannel(uploadConfig.s3, specifiedChannelName, { allowFallback: true });
     if (!s3Channel) {
@@ -397,30 +369,7 @@ async function uploadFileToS3(context, fullId, metadata, returnLink, bucket) {
         metadata.ChannelName = s3Channel.name;
         metadata.S3FileKey = s3FileName;
 
-        // 图像审查
-        if (uploadModerate && uploadModerate.enabled) {
-            try {
-                await db.put(fullId, "", { metadata });
-            } catch {
-                return createResponse("Error: Failed to write to KV database", { status: 500 });
-            }
-
-            const moderateUrl = `https://${url.hostname}/file/${fullId}`;
-            await purgeCDNCache(env, moderateUrl, url);
-            metadata.Label = await moderateContent(env, moderateUrl);
-        }
-
-        // 写入数据库
-        try {
-            await db.put(fullId, "", { metadata });
-        } catch {
-            return createResponse("Error: Failed to write to database", { status: 500 });
-        }
-
-        // 结束上传
-        waitUntil(endUpload(context, fullId, metadata));
-
-        return buildUploadResponse(context, returnLink);
+        return finishUpload(context, fullId, metadata, returnLink, uploadModerate?.enabled);
     } catch (error) {
         return createResponse(`Error: Failed to upload to S3 - ${error.message}`, { status: 500 });
     }
@@ -429,8 +378,7 @@ async function uploadFileToS3(context, fullId, metadata, returnLink, bucket) {
 
 // 上传到Telegram
 async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName, fileType, returnLink) {
-    const { env, waitUntil, uploadConfig, url, formdata, specifiedChannelName } = context;
-    const db = getDatabase(env);
+    const { env, uploadConfig, url, formdata, specifiedChannelName } = context;
 
     // 选择一个 Telegram 渠道上传
     const tgSettings = uploadConfig.telegram;
@@ -503,7 +451,6 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
     }
 
     // 上传文件到 Telegram
-    let res = createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
     try {
         const response = await telegramAPI.sendFile(formdata.get('file'), tgChatId, sendFunction.url, sendFunction.type);
         const fileInfo = telegramAPI.getFileInfo(response);
@@ -513,44 +460,25 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
         metadata.FileSizeBytes = fileInfo.file_size ?? metadata.FileSizeBytes;
         metadata.FileSize = (metadata.FileSizeBytes / 1048576).toFixed(2);
 
-        // 将响应返回给客户端
-        res = buildUploadResponse(context, returnLink);
-
-
         // 图像审查（使用代理域名或官方域名）
         const moderateDomain = tgProxyUrl ? `https://${tgProxyUrl}` : 'https://api.telegram.org';
         const moderateUrl = `${moderateDomain}/file/bot${tgBotToken}/${filePath}`;
         metadata.Label = await moderateContent(env, moderateUrl);
 
-        // 更新metadata，写入KV数据库
-        try {
-            metadata.Channel = "TelegramNew";
-            metadata.ChannelName = tgChannel.name;
-
-            metadata.TgFileId = id;
-            await db.put(fullId, "", {
-                metadata: metadata,
-            });
-        } catch (error) {
-            res = createResponse('Error: Failed to write to KV database', { status: 500 });
-        }
-
-        // 结束上传
-        waitUntil(endUpload(context, fullId, metadata));
-
+        metadata.Channel = 'TelegramNew';
+        metadata.ChannelName = tgChannel.name;
+        metadata.TgFileId = id;
+        return finishUpload(context, fullId, metadata, returnLink);
     } catch (error) {
         console.log('Telegram upload error:', error.message);
-        res = createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
-    } finally {
-        return res;
+        return createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
     }
 }
 
 
 // 外链渠道
 async function uploadFileToExternal(context, fullId, metadata, returnLink) {
-    const { env, waitUntil, formdata } = context;
-    const db = getDatabase(env);
+    const { formdata } = context;
 
     // 直接将外链写入metadata
     metadata.Channel = "External";
@@ -561,27 +489,13 @@ async function uploadFileToExternal(context, fullId, metadata, returnLink) {
         return createResponse('Error: No url provided', { status: 400 });
     }
     metadata.ExternalLink = extUrl;
-    // 写入KV数据库
-    try {
-        await db.put(fullId, "", {
-            metadata: metadata,
-        });
-    } catch (error) {
-        return createResponse('Error: Failed to write to KV database', { status: 500 });
-    }
-
-    // 结束上传
-    waitUntil(endUpload(context, fullId, metadata));
-
-    // 返回结果
-    return buildUploadResponse(context, returnLink);
+    return finishUpload(context, fullId, metadata, returnLink);
 }
 
 
 // 上传到 Discord
 async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
-    const { env, waitUntil, uploadConfig, formdata, specifiedChannelName } = context;
-    const db = getDatabase(env);
+    const { env, uploadConfig, formdata, specifiedChannelName } = context;
 
     // 获取 Discord 渠道配置
     const discordSettings = uploadConfig.discord;
@@ -617,7 +531,7 @@ async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
         return createResponse(`Error: File size exceeds Discord limit (${limitMB}MB), please use another channel`, { status: 413 });
     }
 
-    const discordAPI = new DiscordAPI(discordChannel.botToken);
+    const discordAPI = new DiscordAPI(discordChannel.botToken, discordChannel.proxyUrl);
 
     try {
         // 上传文件到 Discord
@@ -637,26 +551,9 @@ async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
         // 注意：不存储 DiscordAttachmentUrl，因为 Discord 附件 URL 会在约24小时后过期
         // 读取时会通过 API 获取新的 URL
 
-        // 图像审查（使用 Discord CDN URL 或代理 URL）
-        let moderateUrl = fileInfo.url;
-        if (discordChannel.proxyUrl) {
-            moderateUrl = fileInfo.url.replace('https://cdn.discordapp.com', `https://${discordChannel.proxyUrl}`);
-        }
-        metadata.Label = await moderateContent(env, moderateUrl);
+        metadata.Label = await moderateContent(env, fileInfo.url);
 
-        // 写入 KV 数据库
-        try {
-            await db.put(fullId, "", { metadata });
-        } catch (error) {
-            return createResponse('Error: Failed to write to KV database', { status: 500 });
-        }
-
-        // 结束上传
-        waitUntil(endUpload(context, fullId, metadata));
-
-        // 返回成功响应
-        return buildUploadResponse(context, returnLink);
-
+        return finishUpload(context, fullId, metadata, returnLink);
     } catch (error) {
         console.error('Discord upload error:', error.message);
         return createResponse(`Error: Discord upload failed - ${error.message}`, { status: 500 });
@@ -666,8 +563,7 @@ async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
 
 // 上传到 HuggingFace
 async function uploadFileToHuggingFace(context, fullId, sourceMetadata, returnLink) {
-    const { env, waitUntil, uploadConfig, formdata, specifiedChannelName, url } = context;
-    const db = getDatabase(env);
+    const { env, uploadConfig, formdata, specifiedChannelName, url } = context;
 
     // 指定的桶已满或停用时，不能把文件写入同组的 Dataset。跨渠道重试时忽略原渠道名。
     const channelName = url.searchParams.get('uploadChannel') === 'huggingface' ? specifiedChannelName : null;
@@ -723,41 +619,9 @@ async function uploadFileToHuggingFace(context, fullId, sourceMetadata, returnLi
         delete metadata.S3FileKey;
         metadata.HfFilePath = hfFilePath;
 
-        // 图像审查
-        const securityConfig = context.securityConfig;
-        const uploadModerate = securityConfig.upload?.moderate;
-        
-        if (uploadModerate && uploadModerate.enabled) {
-            if (!hfChannel.isPrivate) {
-                // 公开仓库：直接通过公开URL访问进行审查，只写入1次KV
-                metadata.Label = await moderateContent(env, result.fileUrl);
-            } else {
-                // 私有仓库：先写入KV，再通过自己的域名访问进行审查
-                try {
-                    await db.put(fullId, "", { metadata });
-                } catch (error) {
-                    return createResponse('Error: Failed to write to KV database', { status: 500 });
-                }
-                
-                const moderateUrl = `https://${context.url.hostname}/file/${fullId}`;
-                await purgeCDNCache(env, moderateUrl, context.url);
-                metadata.Label = await moderateContent(env, moderateUrl);
-            }
-        }
-
-        // 写入 KV 数据库
-        try {
-            await db.put(fullId, "", { metadata });
-        } catch (error) {
-            return createResponse('Error: Failed to write to KV database', { status: 500 });
-        }
-
-        // 结束上传
-        waitUntil(endUpload(context, fullId, metadata));
-
-        // 返回成功响应
-        return buildUploadResponse(context, returnLink);
-
+        const review = context.securityConfig.upload?.moderate?.enabled;
+        if (review && !hfChannel.isPrivate) metadata.Label = await moderateContent(env, result.fileUrl);
+        return finishUpload(context, fullId, metadata, returnLink, review && hfChannel.isPrivate);
     } catch (error) {
         console.error('HuggingFace upload error:', error.message);
         return createResponse(`Error: HuggingFace upload failed - ${error.message}`, { status: 500 });
@@ -767,8 +631,7 @@ async function uploadFileToHuggingFace(context, fullId, sourceMetadata, returnLi
 
 // 上传到 WebDAV
 async function uploadFileToWebDAV(context, fullId, metadata, returnLink) {
-    const { env, waitUntil, uploadConfig, securityConfig, url, formdata, specifiedChannelName } = context;
-    const db = getDatabase(env);
+    const { env, uploadConfig, securityConfig, formdata, specifiedChannelName } = context;
 
     const webdavSettings = uploadConfig.webdav;
     if (!webdavSettings || !webdavSettings.channels || webdavSettings.channels.length === 0) {
@@ -806,97 +669,11 @@ async function uploadFileToWebDAV(context, fullId, metadata, returnLink) {
             ? webdavAPI.buildPublicUrl(fullId, webdavChannel.publicUrl)
             : '';
 
-        const uploadModerate = securityConfig.upload?.moderate;
-        if (uploadModerate && uploadModerate.enabled) {
-            if (webdavPublicUrl) {
-                metadata.Label = await moderateContent(env, webdavPublicUrl);
-            } else {
-                try {
-                    await db.put(fullId, "", { metadata });
-                } catch {
-                    return createResponse('Error: Failed to write to database', { status: 500 });
-                }
-
-                const moderateUrl = `https://${url.hostname}/file/${fullId}`;
-                await purgeCDNCache(env, moderateUrl, url);
-                metadata.Label = await moderateContent(env, moderateUrl);
-            }
-        }
-
-        try {
-            await db.put(fullId, "", { metadata });
-        } catch {
-            return createResponse('Error: Failed to write to database', { status: 500 });
-        }
-
-        waitUntil(endUpload(context, fullId, metadata));
-
-        return buildUploadResponse(context, returnLink);
+        const review = securityConfig.upload?.moderate?.enabled;
+        if (review && webdavPublicUrl) metadata.Label = await moderateContent(env, webdavPublicUrl);
+        return finishUpload(context, fullId, metadata, returnLink, review && !webdavPublicUrl);
     } catch (error) {
         console.error('WebDAV upload error:', error.message);
         return createResponse(`Error: WebDAV upload failed - ${error.message}`, { status: 500 });
     }
-}
-
-
-// 自动切换渠道重试
-async function tryRetry(err, context, uploadChannel, fullId, metadata, fileExt, fileName, fileType, returnLink) {
-    const { env, url, formdata } = context;
-
-    // 渠道列表（Discord 因为有 10MB 限制，放在最后尝试）
-    const channelList = ['CloudflareR2', 'TelegramNew', 'S3', 'HuggingFace', 'WebDAV', 'Discord'];
-    const errMessages = {};
-    errMessages[uploadChannel] = 'Error: ' + uploadChannel + err;
-
-    // 先用原渠道再试一次（关闭服务端压缩）
-    url.searchParams.set('serverCompress', 'false');
-    let retryRes = null;
-    if (uploadChannel === 'CloudflareR2') {
-        retryRes = await uploadFileToCloudflareR2(context, fullId, metadata, returnLink);
-    } else if (uploadChannel === 'TelegramNew') {
-        retryRes = await uploadFileToTelegram(context, fullId, metadata, fileExt, fileName, fileType, returnLink);
-    } else if (uploadChannel === 'S3') {
-        retryRes = await uploadFileToS3(context, fullId, metadata, returnLink);
-    } else if (uploadChannel === 'HuggingFace') {
-        retryRes = await uploadFileToHuggingFace(context, fullId, metadata, returnLink);
-    } else if (uploadChannel === 'WebDAV') {
-        retryRes = await uploadFileToWebDAV(context, fullId, metadata, returnLink);
-    } else if (uploadChannel === 'Discord') {
-        retryRes = await uploadFileToDiscord(context, fullId, metadata, returnLink);
-    }
-
-    // 原渠道重试成功，直接返回
-    if (retryRes && retryRes.status === 200) {
-        return retryRes;
-    } else if (retryRes) {
-        errMessages[uploadChannel + '_retry'] = 'Error: ' + uploadChannel + ' retry - ' + await retryRes.text();
-    }
-
-    // 原渠道重试失败，切换到其他渠道
-    for (let i = 0; i < channelList.length; i++) {
-        if (channelList[i] !== uploadChannel) {
-            let res = null;
-            if (channelList[i] === 'CloudflareR2') {
-                res = await uploadFileToCloudflareR2(context, fullId, metadata, returnLink);
-            } else if (channelList[i] === 'TelegramNew') {
-                res = await uploadFileToTelegram(context, fullId, metadata, fileExt, fileName, fileType, returnLink);
-            } else if (channelList[i] === 'S3') {
-                res = await uploadFileToS3(context, fullId, metadata, returnLink);
-            } else if (channelList[i] === 'HuggingFace') {
-                res = await uploadFileToHuggingFace(context, fullId, metadata, returnLink);
-            } else if (channelList[i] === 'WebDAV') {
-                res = await uploadFileToWebDAV(context, fullId, metadata, returnLink);
-            } else if (channelList[i] === 'Discord') {
-                res = await uploadFileToDiscord(context, fullId, metadata, returnLink);
-            }
-
-            if (res && res.status === 200) {
-                return res;
-            } else if (res) {
-                errMessages[channelList[i]] = 'Error: ' + channelList[i] + await res.text();
-            }
-        }
-    }
-
-    return createResponse(JSON.stringify(errMessages), { status: 500 });
 }

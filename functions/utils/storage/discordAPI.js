@@ -1,3 +1,5 @@
+import { deleteFailed, storageFailure, takeExtraRequest } from './deletion.js';
+
 // How many times a rate-limited message delete is retried and the longest acceptable wait (seconds);
 // chunked files delete several messages in a row
 const DELETE_RATE_LIMIT_RETRIES = 2;
@@ -8,13 +10,22 @@ const MAX_DELETE_RETRY_AFTER_SECONDS = 5;
  * 用于上传文件到 Discord 频道并获取文件
  */
 export class DiscordAPI {
-    constructor(botToken) {
-        this.botToken = botToken;
-        this.baseURL = 'https://discord.com/api/v10';
+    constructor(botToken, proxyUrl = '') {
+        this.proxyOrigin = proxyUrl ? `https://${proxyUrl}` : '';
+        this.baseURL = `${this.proxyOrigin || 'https://discord.com'}/api/v10`;
         this.defaultHeaders = {
-            'Authorization': `Bot ${this.botToken}`,
+            'Authorization': `Bot ${botToken}`,
             'User-Agent': 'DiscordBot (CloudFlare-ImgBed, 1.0)'
         };
+    }
+
+    // 附件保留 Discord 签名参数。只有 API 请求携带 Bot Token。
+    attachmentURL(url) {
+        const target = new URL(url);
+        if (target.protocol !== 'https:' || !['cdn.discordapp.com', 'media.discordapp.net'].includes(target.hostname)) {
+            throw new Error('INVALID_ATTACHMENT_URL');
+        }
+        return this.proxyOrigin ? this.proxyOrigin + target.pathname + target.search : url;
     }
 
     /**
@@ -36,6 +47,7 @@ export class DiscordAPI {
 
         const response = await fetch(`${this.baseURL}/channels/${channelId}/messages`, {
             method: 'POST',
+            redirect: 'error',
             headers: this.defaultHeaders,
             body: formData
         });
@@ -72,7 +84,7 @@ export class DiscordAPI {
                     file_name: attachment.filename,
                     file_size: attachment.size,
                     content_type: attachment.content_type,
-                    url: attachment.url,
+                    url: this.attachmentURL(attachment.url),
                     proxy_url: attachment.proxy_url
                 };
             }
@@ -97,6 +109,7 @@ export class DiscordAPI {
                 signal?.throwIfAborted();
                 const response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
                     method: 'GET',
+                    redirect: 'error',
                     headers: this.defaultHeaders,
                     signal
                 });
@@ -143,7 +156,7 @@ export class DiscordAPI {
         const message = await this.getMessage(channelId, messageId, maxRetries, { signal });
         
         if (message && message.attachments && message.attachments.length > 0) {
-            return message.attachments[0].url;
+            return this.attachmentURL(message.attachments[0].url);
         }
 
         return null;
@@ -170,20 +183,17 @@ export class DiscordAPI {
      * 删除消息（用于删除文件）
      * @param {string} channelId - 频道 ID
      * @param {string} messageId - 消息 ID
-     * @param {{remaining: number}} [requestBudget] - optional allowance for rate-limit retries: the caller counts the
-     *   first request, each retry takes one, and when it runs out there are no more retries and it counts as a failure
+     * @param {object} [options] - 当前文件的删除结果和批次请求额度
      * @returns {Promise<boolean>} 是否删除成功
      */
-    async deleteMessage(channelId, messageId, requestBudget) {
+    async deleteMessage(channelId, messageId, options = {}) {
         try {
             let response;
             for (let attempt = 0; ; attempt++) {
-                if (requestBudget && attempt > 0) {
-                    if (requestBudget.remaining <= 0) return false;
-                    requestBudget.remaining--;
-                }
+                if (attempt > 0 && !takeExtraRequest(options)) return false;
                 response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
                     method: 'DELETE',
+                    redirect: 'manual',
                     headers: this.defaultHeaders
                 });
                 // When rate-limited, wait Discord's retry_after (seconds) and retry; with no valid wait, too long a wait,
@@ -202,7 +212,7 @@ export class DiscordAPI {
             }
 
             // Discord 删除成功返回 204 No Content
-            if (response.status === 204 || response.ok) {
+            if (response.status === 204) {
                 return true;
             }
 
@@ -213,13 +223,12 @@ export class DiscordAPI {
                 if (error?.code === 10008) {
                     return true;
                 }
+                if (error?.code === 10003) return deleteFailed(options, 'STORAGE_CONFIG');
             }
 
-            console.error('Discord deleteMessage error:', response.status, response.statusText);
-            return false;
-        } catch (error) {
-            console.error('Error deleting Discord message:', error.message);
-            return false;
+            return deleteFailed(options, storageFailure(response.status));
+        } catch {
+            return deleteFailed(options, 'STORAGE_UNAVAILABLE');
         }
     }
 }

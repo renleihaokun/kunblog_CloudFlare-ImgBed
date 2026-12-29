@@ -1,8 +1,9 @@
 import { hfBucketAsS3 } from '../utils/storage/storageRouting.js';
 import { fetchSecurityConfig } from "../utils/sysConfig";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../utils/purgeCache";
-import { addFileToIndex } from "../utils/indexManager.js";
+import { fileSaves } from '../utils/database/fileChanges.js';
 import { getDatabase } from '../utils/databaseAdapter.js';
+import { fileDatabaseOperation } from '../utils/database/errors.js';
 import { resolveFileExt } from '../utils/mimeTypes.js';
 import { isUploadFormatAllowed } from '../utils/uploadFormat.js';
 import { analyzeUploadedImage } from '../utils/ai/uploadAnalysis.js';
@@ -23,6 +24,26 @@ export function createResponse(body, options = {}) {
             ...defaultHeaders,
             ...options.headers
         }
+    });
+}
+
+export async function saveUploadRecord(db, fileId, metadata, value = '') {
+    const changes = fileSaves(db);
+    await fileDatabaseOperation('DATABASE_WRITE', () => changes.save(fileId, value, metadata));
+    return changes;
+}
+
+export function uploadDatabaseError(error) {
+    const { operation, code } = error;
+    console.error('Upload database error:', operation, code, error.cause?.message);
+    const messages = {
+        DATABASE_READ: 'Failed to read upload settings or file records.',
+        DATABASE_WRITE: 'Could not confirm that the file record was saved.',
+        DATABASE_LABEL: 'File record saved, but the moderation result could not be saved.',
+        FILE_CHANGED: 'File changed during moderation.',
+    };
+    return createResponse(JSON.stringify({ error: messages[operation], code, operation, retryable: false }), {
+        status: 500, headers: { 'Content-Type': 'application/json' }
     });
 }
 
@@ -376,11 +397,11 @@ export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
     await purgePublicFileListCache(url.origin, normalizedFolder);
 }
 
-// 结束上传：清除缓存，维护索引
-export async function endUpload(context, fileId, metadata) {
+// 站内审核可能再次更新标签，在审核结束后同步最终元数据。
+export async function endUpload(context, fileId, metadata, changes) {
     const { env, url } = context;
 
-    await addFileToIndex(context, fileId, metadata);
+    await changes.flush();
 
     // 清除CDN缓存
     const cdnUrl = `https://${url.hostname}/file/${fileId}`;

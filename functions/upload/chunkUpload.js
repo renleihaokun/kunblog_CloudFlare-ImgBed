@@ -1,7 +1,8 @@
+import { FileDatabaseError } from '../utils/database/errors.js';
 import { HuggingFaceAPI } from '../utils/storage/huggingfaceAPI.js';
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ======= 客户端分块上传处理 ======= */
-import { createResponse, selectUploadChannel, bindChunkChannel, multipartS3Channel, checkUploadFormat, selectConsistentChannel, buildUniqueFileId, endUpload } from './uploadTools';
+import { saveUploadRecord, uploadDatabaseError, createResponse, selectUploadChannel, bindChunkChannel, multipartS3Channel, checkUploadFormat, selectConsistentChannel, buildUniqueFileId, endUpload } from './uploadTools';
 import { TelegramAPI } from '../utils/storage/telegramAPI';
 import { DiscordAPI } from '../utils/storage/discordAPI';
 import { CreateMultipartUploadCommand, UploadPartCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
@@ -12,13 +13,10 @@ import { resolveFileType } from '../utils/mimeTypes.js';
 
 // 初始化分块上传
 export async function initializeChunkedUpload(context) {
-    const { request, env, url } = context;
+    const { formdata, env, url } = context;
     const db = getDatabase(env);
 
     try {
-        // 解析表单数据
-        const formdata = await request.formData();
-
         const originalFileName = formdata.get('originalFileName');
         const originalFileType = resolveFileType(originalFileName, formdata.get('originalFileType'));
         const totalChunks = parseInt(formdata.get('totalChunks'));
@@ -97,12 +95,8 @@ export async function initializeChunkedUpload(context) {
 
 // 处理客户端分块上传
 export async function handleChunkUpload(context) {
-    const { env, request, url, waitUntil } = context;
+    const { env, formdata, url, waitUntil } = context;
     const db = getDatabase(env);
-
-    // 解析表单数据
-    const formdata = await request.formData();
-    context.formdata = formdata;
 
     try {
         const chunk = formdata.get('file');
@@ -247,7 +241,7 @@ async function uploadChunkToStorage(context, chunkData, chunkMetadata, maxRetrie
         } else if (uploadChannel === 'telegram') {
             uploadResult = await uploadSingleChunkToTelegram(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
         } else if (uploadChannel === 'discord') {
-            uploadResult = await uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
+            uploadResult = await uploadSingleChunkToDiscord(context, chunkData, chunkIndex, uploadId, originalFileName);
         }
         if (uploadResult?.success) return uploadResult;
         if (retry === maxRetries - 1) throw new Error(uploadResult?.error || 'Chunk upload failed');
@@ -438,7 +432,7 @@ async function uploadSingleChunkToTelegram(context, chunkData, chunkIndex, total
 }
 
 // 上传单个分块到Discord
-async function uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType) {
+async function uploadSingleChunkToDiscord(context, chunkData, chunkIndex, uploadId, originalFileName) {
     const { uploadConfig, specifiedChannelName } = context;
 
     try {
@@ -454,29 +448,17 @@ async function uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalC
             discordChannel = selectConsistentChannel(discordChannels, uploadId, discordSettings.loadBalance?.enabled);
         }
 
-        console.log(`Uploading Discord chunk ${chunkIndex} for uploadId: ${uploadId}, selected channel: ${discordChannel.name || 'default'}`);
-
         if (!discordChannel) {
             return { success: false, error: 'No Discord channel provided' };
         }
-
-        const botToken = discordChannel.botToken;
-        const channelId = discordChannel.channelId;
+        console.log(`Uploading Discord chunk ${chunkIndex} for uploadId: ${uploadId}, selected channel: ${discordChannel.name || 'default'}`);
 
         // 创建分块文件名
         const chunkFileName = `${originalFileName}.part${chunkIndex.toString().padStart(3, '0')}`;
         const chunkBlob = new Blob([chunkData], { type: 'application/octet-stream' });
 
         // 上传分块到Discord（带重试）
-        const chunkInfo = await uploadChunkToDiscordWithRetry(
-            botToken,
-            channelId,
-            chunkBlob,
-            chunkFileName,
-            chunkIndex,
-            totalChunks,
-            2 // maxRetries
-        );
+        const chunkInfo = await uploadChunkToDiscordWithRetry(discordChannel, chunkBlob, chunkFileName, chunkIndex);
 
         if (!chunkInfo) {
             return { success: false, error: 'Failed to upload chunk to Discord' };
@@ -502,12 +484,11 @@ async function uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalC
 }
 
 // 将每个分块上传至Discord，支持失败重试和 rate limit 处理
-async function uploadChunkToDiscordWithRetry(botToken, channelId, chunkBlob, chunkFileName, chunkIndex, totalChunks, maxRetries = 2) {
+async function uploadChunkToDiscordWithRetry(channel, chunkBlob, chunkFileName, chunkIndex, maxRetries = 2) {
+    const discordAPI = new DiscordAPI(channel.botToken, channel.proxyUrl);
     for (let attempt = 0; attempt < maxRetries; attempt++) {
         try {
-            const discordAPI = new DiscordAPI(botToken);
-
-            const response = await discordAPI.sendFile(chunkBlob, channelId, chunkFileName);
+            const response = await discordAPI.sendFile(chunkBlob, channel.channelId, chunkFileName);
 
             if (!response || !response.id) {
                 throw new Error('Invalid Discord response');
@@ -742,10 +723,10 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
         }
 
         // 写入最终的数据库记录，分片信息作为value
-        await db.put(fullId, chunksData, { metadata });
+        const changes = await saveUploadRecord(db, fullId, metadata, chunksData);
 
         // 异步结束上传
-        waitUntil(endUpload(context, fullId, metadata));
+        waitUntil(endUpload(context, fullId, metadata, changes));
 
         // 构建公开访问链接（使用 urlPrefix 配置）
         const pageConfig = await fetchPageConfig(env);
@@ -770,6 +751,7 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
         );
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) return uploadDatabaseError(error);
         return createResponse(`Telegram Channel Error: Large file upload failed - ${error.message}`, { status: 500 });
     }
 }

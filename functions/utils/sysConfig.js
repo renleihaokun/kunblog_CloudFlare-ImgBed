@@ -29,7 +29,7 @@ async function filterChannelsByQuota(context, settings) {
     }
 }
 
-export async function fetchUploadConfig(env, context = null) {
+export async function fetchUploadConfig(env, context = null, { throwOnError = false } = {}) {
     try {
         const db = getDatabase(env);
         const settings = await getUploadConfig(db, env);
@@ -45,6 +45,7 @@ export async function fetchUploadConfig(env, context = null) {
 
         return settings;
     } catch (error) {
+        if (throwOnError) throw error;
         console.error('Failed to fetch upload config:', error);
         // 返回默认配置
         return {
@@ -60,7 +61,7 @@ export async function fetchUploadConfig(env, context = null) {
 
 export async function fetchSecurityConfig(env, options = {}) {
     try {
-        const db = getDatabase(env);
+        const db = options.settings ?? getDatabase(env);
         const settings = await getSecurityConfig(db, env);
         return settings;
     } catch (error) {

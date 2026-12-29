@@ -45,14 +45,32 @@ try {
     await writeFile(join(fixture, 'frontend-dist/index.html'), spaHtml);
     await writeFile(join(fixture, 'frontend-dist/.sanyue-build.json'), JSON.stringify(build));
     await writeFile(join(fixture, 'frontend-dist/style.css'), 'body { color: red; }');
+    // 两个回环地址都能访问测试服务。通过最终 URL 验证只有当前请求的同源调用走内部端口。
+    await writeFile(join(fixture, 'functions/api/selfFetch.js'), `
+        export async function onRequest({ env }) {
+            const asset = new URL('http://127.0.0.1:' + env.PORT + '/style.css');
+            const response = await fetch(asset, { method: 'HEAD' });
+            return new Response(new URL(response.url).hostname);
+        }
+    `);
 
     await mkdir(join(fixture, 'data'));
     const sqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
     try {
         sqlite.exec(await readFile(join(fixture, 'database/init.sql'), 'utf8'));
+        sqlite.exec(`CREATE INDEX idx_files_tags ON files(tags);
+            INSERT INTO files(id, metadata) VALUES ('legacy/photo', '{"TimeStamp":1}')`);
         const db = getDatabase({ img_d1: sqlite });
-        await db.put('manage@sysConfig@others', JSON.stringify({ webDAV: { enabled: true, username: 'dav-user', password: 'test-password' } }));
-        await db.put('blobs/ab/test-image', '', { metadata: { Channel: 'CloudflareR2', FileName: 'image.png', FileType: 'image/png' } });
+        await db.put('manage@sysConfig@others', JSON.stringify({
+            webDAV: { enabled: true, username: 'dav-user', password: 'test-password' },
+            randomImageAPI: { enabled: true, allowedDir: 'blobs' },
+        }));
+        await db.put('blobs/ab/test-image', '', {
+            metadata: {
+                Channel: 'CloudflareR2', FileName: 'image.png', FileType: 'image/png',
+                TimeStamp: 1, Directory: 'blobs/ab/',
+            },
+        });
         await new LocalR2Storage(join(fixture, 'data/r2')).put('blobs/ab/test-image', 'image-bytes');
     } finally {
         sqlite.db.close();
@@ -88,6 +106,14 @@ try {
         });
     });
 
+    const upgraded = new SqliteD1(join(fixture, 'data/database.sqlite'));
+    try {
+        assert.equal(await upgraded.prepare("SELECT directory FROM files WHERE id='legacy/photo'").first('directory'), 'legacy/');
+        assert.equal(await upgraded.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_files_tags'").first(), null);
+    } finally {
+        upgraded.db.close();
+    }
+
     const cases = [
         ['/', {}, 200],
         ['/index.html', {}, 200],
@@ -119,18 +145,43 @@ try {
             assert.equal(config.serverRuntime, 'node');
             assert.equal(config.supportsIndexRebuild, false);
         }
-        if (path.endsWith('action=info')) assert.equal(JSON.parse(body).databaseType, 'd1');
+        if (path.endsWith('action=info')) {
+            const info = JSON.parse(body);
+            assert.equal(info.databaseType, 'd1');
+            assert.equal(info.database.type, 'SQLite');
+            assert.equal(info.database.status, 'ready');
+        }
         if (path.endsWith('action=rebuild')) assert.match(body, /No action needed/);
         if (path.endsWith('/index/config')) assert.equal(JSON.parse(body).code, 'UNSUPPORTED');
     }
 
+    const internalOrigin = `http://localhost:${port}`;
+    async function checkSelfFetch(base, expectedHost) {
+        const response = await fetch(base + '/api/selfFetch', { signal: AbortSignal.timeout(10000) });
+        assert.equal(await response.text(), expectedHost);
+    }
+    await checkSelfFetch(internalOrigin, '127.0.0.1');
+    await Promise.all([
+        checkSelfFetch(origin, 'localhost'),
+        checkSelfFetch(internalOrigin, '127.0.0.1'),
+    ]);
+    const random = await fetch(origin + '/random?type=img&dir=blobs', { signal: AbortSignal.timeout(10000) });
+    assert.equal(random.status, 200);
+    assert.equal(await random.text(), 'image-bytes');
+
     const payload = Buffer.from([0, 255, 128, 13, 10, 45, 45, 0, 1]);
-    const upload = await fetch(origin + '/upload?uploadChannel=cfr2&autoRetry=false', powerShellForm(payload));
-    assert.equal(upload.status, 200);
-    const [{ src }] = await upload.json();
-    const download = await fetch(origin + src);
-    assert.equal(download.status, 200);
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()), payload);
+    const browser = new FormData();
+    browser.append('file', new Blob([payload]), 'image.png');
+    // 反向代理已设置 X-Real-IP 时，服务端会保留 Hono 的只读请求方法（#826）。
+    const proxied = { method: 'POST', headers: { 'X-Real-IP': '192.0.2.7' }, body: browser };
+    for (const init of [powerShellForm(payload), proxied]) {
+        const upload = await fetch(origin + '/upload?uploadChannel=cfr2&autoRetry=false', init);
+        assert.equal(upload.status, 200);
+        const [{ src }] = await upload.json();
+        const download = await fetch(origin + src);
+        assert.equal(download.status, 200);
+        assert.deepEqual(Buffer.from(await download.arrayBuffer()), payload);
+    }
 
     // 开启 CDN 后验证 /、/index.html、/dashboard 均能收到完整 HTML（含 #app，无 Content-Length 截断），以及 ?local=1 绕过。
     const enableSqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
@@ -172,7 +223,7 @@ try {
     const imageBody = await image.text();
     assert.equal(image.status, 200, `${imageBody}\n${output}`);
     assert.equal(imageBody, 'image-bytes');
-    console.log('Server headers passed: HTML, SPA fallback, static GET/HEAD, API errors and authenticated WebDAV HEAD/GET over SQLite/R2');
+    console.log('Server checks passed: HTML, static assets, API errors, request isolation, random images and WebDAV over SQLite/R2');
 } finally {
     if (server) {
         if (server.exitCode === null) server.kill();

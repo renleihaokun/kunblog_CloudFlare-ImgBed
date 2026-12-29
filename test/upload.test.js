@@ -68,6 +68,11 @@ describe('upload', () => {
         };
     }
 
+    // 分块处理函数直接接收上传入口已解析的表单。
+    function chunkContext(url, formdata) {
+        return { ...context(url), formdata };
+    }
+
     it('requires upload permission before parsing a file or writing to storage', async () => {
         const route = await loadFunction('functions/upload/index.js', {
             ...mocks,
@@ -76,7 +81,9 @@ describe('upload', () => {
                 return false;
             },
         });
-        const response = await route.onRequest(context('https://test/upload?uploadChannel=cfr2'));
+        const ctx = context('https://test/upload?uploadChannel=cfr2');
+        ctx.data = { parseUploadForm: () => assert.fail('Read the body before authentication') };
+        const response = await route.onRequest(ctx);
         assert.equal(response.status, 401);
         assert.equal(response.headers.get('Cache-Control'), 'no-store');
         assert.equal(db.records.size, 0);
@@ -166,7 +173,6 @@ describe('upload', () => {
         const gate = new Promise(resolve => { release = resolve; });
         const tail = await loadFunction('functions/upload/uploadTools.js', {
             purgeRandomFileListCache: async () => {}, purgePublicFileListCache: async () => {}, purgeCFCache: async () => {},
-            addFileToIndex: async () => ({ success: true }),
             analyzeUploadedImage: async () => { started = true; await gate; finished = true; },
         });
         const route = await loadFunction('functions/upload/index.js', { ...mocks, endUpload: tail.endUpload });
@@ -181,6 +187,110 @@ describe('upload', () => {
         } finally { release(); await Promise.all(waits); }
         assert.equal(finished, true);
     });
+
+    for (const stage of ['initial', 'review', 'unchanged', 'updated']) {
+        it('does not repeat a private HF upload when saving metadata: ' + stage, async () => {
+            const { db: adapter, sqlite } = await sqliteDatabase();
+            let uploads = 0;
+            let inserts = 0;
+            let updates = 0;
+            const prepare = sqlite.prepare.bind(sqlite);
+            sqlite.prepare = sql => {
+                if (sql.includes('INSERT INTO files')) {
+                    inserts++;
+                    if (stage === 'initial') throw new Error('D1_ERROR: database unavailable');
+                }
+                if (sql.includes('UPDATE files SET label')) {
+                    updates++;
+                    if (stage === 'review') throw new Error('D1_ERROR: exceeded daily rows written limit');
+                }
+                return prepare(sql);
+            };
+            const route = await loadFunction('functions/upload/index.js', {
+                ...mocks,
+                getDatabase: () => adapter,
+                fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: true } } }),
+                purgeCDNCache: async () => {},
+                moderateContent: async () => stage === 'unchanged' ? 'None' : 'everyone',
+                HuggingFaceAPI: class {
+                    async uploadFile() { uploads++; return { success: true }; }
+                },
+            });
+            try {
+                const form = new FormData();
+                form.append('file', new File([png()], 'test.png'));
+                const response = await route.onRequest(context('https://test/upload?uploadChannel=huggingface&uploadNameType=origin&autoRetry=true', form));
+                const body = await response.json();
+                assert.equal(uploads, 1);
+                assert.equal(inserts, 1);
+                assert.equal(updates, ['initial', 'unchanged'].includes(stage) ? 0 : 1);
+                const record = await adapter.getWithMetadata('test.png');
+                if (stage === 'initial' || stage === 'review') {
+                    assert.equal(response.status, 500);
+                    assert.equal(body.operation, stage === 'initial' ? 'DATABASE_WRITE' : 'DATABASE_LABEL');
+                    assert.equal(body.code, stage === 'initial' ? 'DATABASE_WRITE' : 'D1_WRITE_LIMIT');
+                    assert.equal(body.retryable, false);
+                    assert.equal(record?.metadata.Label, stage === 'initial' ? undefined : 'None');
+                } else {
+                    assert.equal(body[0].src, '/file/test.png');
+                    assert.equal(record.metadata.Label, stage === 'updated' ? 'everyone' : 'None');
+                    assert.equal(sqlite.db.prepare('SELECT label FROM files').get().label, record.metadata.Label);
+                }
+            } finally {
+                sqlite.db.close();
+            }
+        });
+    }
+
+    for (const outcome of ['rejected', 'written', 'replaced', 'unreadable']) {
+        it('only indexes the confirmed KV upload after a moderation write error: ' + outcome, async () => {
+            const adapter = getDatabase({ img_url: db });
+            const update = adapter.updateUploadLabel.bind(adapter);
+            adapter.updateUploadLabel = (id, metadata, label) => update(id, metadata, label, 0);
+            const put = db.put;
+            let uploads = 0, reviews = 0, completed = 0;
+            db.put = async (id, value, options) => {
+                if (id !== 'test.png' || options.metadata.Label !== 'everyone') return put(id, value, options);
+                reviews++;
+                if (outcome === 'written') await put(id, value, options);
+                if (outcome === 'replaced') db.records.get(id).metadata.HfFilePath = 'replacement.png';
+                if (outcome === 'unreadable') db.getWithMetadata = async () => { throw new Error('KV read failed'); };
+                throw new Error('KV rate limit');
+            };
+            const route = await loadFunction('functions/upload/index.js', {
+                ...mocks,
+                getDatabase: () => adapter,
+                fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: true } } }),
+                purgeCDNCache: async () => {},
+                moderateContent: async () => 'everyone',
+                endUpload: async () => { completed++; },
+                HuggingFaceAPI: class {
+                    async uploadFile() { uploads++; return { success: true }; }
+                },
+            });
+            const form = new FormData();
+            form.append('file', new File([png()], 'test.png'));
+            const response = await route.onRequest(context('https://test/upload?uploadChannel=huggingface&uploadNameType=origin&autoRetry=true', form));
+            await Promise.all(waits);
+            const body = await response.json();
+            assert.equal(response.status, 500);
+            assert.equal(body.operation, 'DATABASE_LABEL');
+            assert.equal(body.code, 'DATABASE_RATE_LIMIT');
+            assert.equal(body.retryable, false);
+            assert.equal(uploads, 1);
+            assert.equal(reviews, 1);
+            assert.equal(completed, 0);
+            const operations = [...db.records].filter(([key]) => key.startsWith('manage@index@operation_'))
+                .map(([, record]) => JSON.parse(record.value));
+            if (outcome === 'replaced' || outcome === 'unreadable') {
+                assert.equal(operations.length, 0);
+            } else {
+                assert.equal(operations.length, 1);
+                assert.equal(operations[0].type, 'batch_add');
+                assert.deepEqual(operations[0].data.files, [{ fileId: 'test.png', metadata: db.records.get('test.png').metadata }]);
+            }
+        });
+    }
 
     for (const channel of ['cfr2', 's3', 'webdav']) {
         for (const [type, expected] of [['application/octet-stream; charset=binary', 'image/png'], ['application/pdf; name=Test', 'application/pdf; name=test']]) {
@@ -269,22 +379,19 @@ describe('upload', () => {
         const form = new FormData();
         form.set('originalFileName', 'file.exe');
         form.set('totalChunks', '1');
-        const ctx = context('https://test/upload?uploadChannel=cfr2', form);
+        const ctx = chunkContext('https://test/upload?uploadChannel=cfr2', form);
         const restricted = { fileFormat: { enabled: true, mode: 'whitelist', extensions: ['png'] } };
         ctx.uploadConfig = restricted;
         assert.equal((await chunk.initializeChunkedUpload(ctx)).status, 400);
         assert.equal(db.records.size, 0);
         ctx.uploadConfig = await mocks.fetchUploadConfig();
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         const { uploadId } = await (await chunk.initializeChunkedUpload(ctx)).json();
         const saved = structuredClone([...db.records]);
         ctx.uploadConfig = restricted;
         form.set('uploadId', uploadId);
         form.set('chunkIndex', '0');
         form.set('file', new File([png()], 'part.png', { type: 'image/png' }));
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         assert.equal((await (await chunk.handleChunkUpload(ctx)).json()).code, 'UPLOAD_FORMAT_NOT_ALLOWED');
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         assert.equal((await (await merge.handleChunkMerge(ctx)).json()).code, 'UPLOAD_FORMAT_NOT_ALLOWED');
         assert.deepEqual([...db.records], saved);
         assert.deepEqual(storage, {});
@@ -301,6 +408,42 @@ describe('upload', () => {
             assert.equal((await response.json()).code, 'UPLOAD_FORMAT_NOT_ALLOWED');
             assert.equal(db.records.size, 0);
         }
+    });
+
+    it('routes Discord API calls and signed attachments through the same proxy without sending the token to attachments', async () => {
+        const channel = { name: 'photos', channelId: '42', botToken: 'token', proxyUrl: 'proxy.test' };
+        const path = '/attachments/42/2/image.png?ex=123&hm=a%2Bb';
+        const requests = [];
+        const { DiscordAPI } = await loadFunction('functions/utils/storage/discordAPI.js', {}, {
+            async fetch(url, init) {
+                const request = new Request(url, init);
+                requests.push([request.method, url, request.headers.get('Authorization')]);
+                if (request.method === 'DELETE') return new Response(null, { status: 204 });
+                if (url.endsWith(path)) return new Response(png());
+                return Response.json({ id: '1', attachments: [{ url: 'https://cdn.discordapp.com' + path }] });
+            }
+        });
+        const route = await loadFunction('functions/upload/index.js', {
+            ...mocks, DiscordAPI,
+            fetchUploadConfig: async () => ({ discord: { channels: [channel] } }),
+            moderateContent: async (env, url) => { storage.url = url; return 'None'; }
+        });
+        const form = new FormData();
+        form.append('file', new File([png()], 'image.png', { type: 'image/png' }));
+        const response = await route.onRequest(context('https://test/upload?uploadChannel=discord&autoRetry=false', form));
+        assert.equal(response.status, 200);
+        assert.equal(storage.url, 'https://proxy.test' + path);
+        const api = new DiscordAPI(channel.botToken, channel.proxyUrl);
+        await api.getFileContent('42', '1');
+        assert.equal(await api.deleteMessage('42', '1'), true);
+        const messages = 'https://proxy.test/api/v10/channels/42/messages';
+        assert.deepEqual(requests, [
+            ['POST', messages, 'Bot token'],
+            ['GET', messages + '/1', 'Bot token'],
+            ['GET', 'https://proxy.test' + path, null],
+            ['DELETE', messages + '/1', 'Bot token'],
+        ]);
+        assert.throws(() => api.attachmentURL('https://unexpected.test/file'), /INVALID_ATTACHMENT_URL/);
     });
 
     it('retains Telegram special-format routing and serverCompress=false', async () => {
@@ -337,7 +480,7 @@ describe('upload', () => {
             form.set('originalFileName', 'photo.png');
             form.set('originalFileType', fileType);
             form.set('totalChunks', '1');
-            const uploadContext = context(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
+            const uploadContext = chunkContext(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
             uploadContext.uploadConfig = await mocks.fetchUploadConfig();
             if (channel === 'huggingface') {
                 const hf = uploadContext.uploadConfig.huggingface;
@@ -365,7 +508,7 @@ describe('upload', () => {
             partForm.set('uploadId', uploadId);
             partForm.set('chunkIndex', '0');
             partForm.set('file', new File([png()], 'part'));
-            uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: partForm });
+            uploadContext.formdata = partForm;
             const uploaded = await chunk.handleChunkUpload(uploadContext);
             assert.equal(uploaded.status, 200);
             assert.equal(storage.contentType, expected);
@@ -379,7 +522,7 @@ describe('upload', () => {
             mergeForm.set('totalChunks', '1');
             mergeForm.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
             // No MIME in merge request: reuse the type stored in the session.
-            uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: mergeForm });
+            uploadContext.formdata = mergeForm;
             uploadContext.securityConfig.upload.recordUploadIp = false;
             const merged = await merge.handleChunkMerge(uploadContext);
             assert.equal(merged.status, 200, await merged.clone().text());
@@ -449,7 +592,7 @@ describe('upload', () => {
             form.set('originalFileName', session.originalFileName);
             form.set('uploadId', uploadId);
             form.set('totalChunks', String(session.totalChunks));
-            const ctx = context('https://test/upload?uploadChannel=huggingface', form);
+            const ctx = chunkContext('https://test/upload?uploadChannel=huggingface', form);
             ctx.uploadConfig = { huggingface: { channels: [{ name: 'bucket', storageType: 'bucket', repo: 'owner/photos' }] } };
             const prepare = sqlite.prepare.bind(sqlite);
             let queries = 0;
@@ -475,12 +618,12 @@ describe('upload', () => {
         const form = new FormData();
         form.set('originalFileName', 'photo.png');
         form.set('totalChunks', '1');
-        const ctx = context('https://test/upload?uploadChannel=cfr2', form);
+        const ctx = chunkContext('https://test/upload?uploadChannel=cfr2', form);
         const initialized = await chunk.initializeChunkedUpload(ctx);
         const { uploadId } = await initialized.json();
         assert.equal(JSON.parse(await db.get(`upload_session_${uploadId}`)).originalFileType, 'image/png');
         form.delete('originalFileName');
-        assert.equal((await chunk.initializeChunkedUpload(context('https://test/upload', form))).status, 400);
+        assert.equal((await chunk.initializeChunkedUpload(chunkContext('https://test/upload', form))).status, 400);
     });
 
     it('normalizes HuggingFace direct-upload naming and committed metadata', async () => {

@@ -1,7 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import { routes } from 'imgbed:routes';
 import { bindings, handleRequest } from './runtime.js';
-import { prepareUploadForm } from '../server/uploadForm.js';
 import { runMaintenanceJob } from '../../functions/utils/maintenanceService.js';
 
 function resolveHost(hostname) {
@@ -9,7 +8,7 @@ function resolveHost(hostname) {
 }
 
 export function cloud(event) {
-    return handleRequest(event, routes, { dnsLookup: resolveHost, prepareUploadForm });
+    return handleRequest(event, routes, resolveHost);
 }
 
 export async function maintenance({ request, env }) {

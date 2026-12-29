@@ -63,7 +63,7 @@ export class KVAdapter {
             }
             // 索引读取异常时，不能用空列表把已知的文件总数覆盖为 0。
             if (!files || (!files.length && !result.more && !result.conflict)) {
-                if (Number.isSafeInteger(totalCount) && totalCount > 0) {
+                if (!options.trendOnly && Number.isSafeInteger(totalCount) && totalCount > 0) {
                     return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
                 }
                 return { success: false, error: 'Index unavailable' };
@@ -80,9 +80,11 @@ export class KVAdapter {
 
         index.files.forEach(file => {
             const metadata = file.metadata || {};
+            const channel = normalizeChannel(metadata.Channel);
+            addUploadTrendPoint(uploadTrend, metadata, channel);
+            if (options.trendOnly) return;
 
             // 渠道统计
-            const channel = normalizeChannel(metadata.Channel);
             incrementStat(channelStats, channel);
 
             // 目录统计
@@ -96,9 +98,8 @@ export class KVAdapter {
                 listType = 'Block';
             }
             incrementStat(typeStats, listType);
-
-            addUploadTrendPoint(uploadTrend, metadata, channel);
         });
+        if (options.trendOnly) return { success: true, uploadTrend: finalizeUploadTrend(uploadTrend) };
 
         return {
             success: true,
@@ -144,22 +145,50 @@ export class KVAdapter {
         return pickRandomFile(this, options);
     }
 
-    async listUploadIPs(start, count) {
-        const { files } = await this.queryFiles({ count: -1, includeSubdirFiles: true });
-        const groups = groupByIP(files).sort((a, b) => b.count - a.count);
-        return groups.slice(start, start + count);
+    listUploadIPs(start, count) {
+        // 索引按上传时间倒序排列，首次遇到的地址就是该 IP 最近一次上传的归属地。
+        const groups = new Map();
+        const collector = {
+            append(chunk) {
+                for (const { metadata } of chunk) {
+                    const ip = metadata?.UploadIP;
+                    if (!ip) continue;
+                    const group = groups.get(ip);
+                    if (group) group.count++;
+                    else groups.set(ip, { ip, address: metadata.UploadAddress || '未知', count: 1 });
+                }
+            },
+            result() {
+                return [...groups.values()].sort((a, b) => b.count - a.count).slice(start, start + count);
+            }
+        };
+        return this.queryFiles({ collector });
     }
 
-    async listFilesByIP(ip, start, count) {
-        const { files } = await this.queryFiles({ count: -1, includeSubdirFiles: true });
-        const matches = files.filter(file => file.metadata?.UploadIP === ip);
-        return { files: matches.slice(start, start + count), total: matches.length };
+    listFilesByIP(ip, start, count, order) {
+        const files = [];
+        let total = 0;
+        const collector = {
+            ascending: order === 'asc',
+            append(chunk) {
+                for (let i = 0; i < chunk.length; i++) {
+                    const file = chunk[this.ascending ? chunk.length - 1 - i : i];
+                    if (file.metadata?.UploadIP !== ip) continue;
+                    if (total >= start && files.length < count) files.push(file);
+                    total++;
+                }
+            },
+            result() {
+                return { files, total };
+            }
+        };
+        return this.queryFiles({ collector });
     }
 
     // 先写新标记，再保存文件。记录写入失败时，清理任务可以识别多余的标记。
     async put(key, value, options = {}) {
         const expiresAt = key.startsWith('manage@') ? null : getExpiresAt(options.metadata);
-        if (expiresAt !== null) {
+        if (expiresAt !== null && expiresAt !== options.previousExpiresAt) {
             await this.#kv.put(buildExpiryMarkerKey(expiresAt, key), '');
         }
         const { previousExpiresAt, ...storageOptions } = options;
@@ -168,6 +197,32 @@ export class KVAdapter {
             await this.expiry.removeMarker(buildExpiryMarkerKey(previousExpiresAt, key));
         }
         return result;
+    }
+
+    async updateFileMetadata(fileId, record, metadata) {
+        await this.put(fileId, record.value, { metadata, previousExpiresAt: getExpiresAt(record.metadata) });
+        return true;
+    }
+
+    async updateUploadLabel(fileId, metadata, label, savedAt) {
+        // Workers KV 同一个键每秒只能写一次。只在审核完成得较快且确实要改标签时等待。
+        const delay = savedAt + 1000 - Date.now();
+        if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+        try {
+            const current = await this.getWithMetadata(fileId);
+            if (current?.metadata?.TimeStamp !== metadata.TimeStamp || current.metadata.Label !== metadata.Label) return false;
+            // 到期时间未变，不重复写入清理标记。
+            await this.#kv.put(fileId, current.value, { metadata: { ...current.metadata, Label: label } });
+            return true;
+        } catch (error) {
+            // 审核写回失败会跳过上传收尾。核对原记录后，只补记 KV 实际保存的版本。
+            const saved = await this.getWithMetadata(fileId).catch(() => null);
+            if (saved?.metadata && Object.entries(metadata).every(([key, value]) =>
+                key === 'Label' || JSON.stringify(saved.metadata[key]) === JSON.stringify(value))) {
+                await this.index.recordBatch('batch_add', { files: [{ fileId, metadata: saved.metadata }] });
+            }
+            throw error;
+        }
     }
 
     get(key, options = {}) {
@@ -192,8 +247,18 @@ export class KVAdapter {
         if (expiresAt !== null) await this.expiry.removeMarker(buildExpiryMarkerKey(expiresAt, fileId));
     }
 
-    async moveFile(fileId, newFileId, value, metadata) {
-        await this.put(newFileId, value, { metadata });
+    async removeFileRecord(fileId, record, { ifUnchanged = false } = {}) {
+        // KV 不支持条件删除，强制清理元数据前额外核对版本。
+        if (ifUnchanged) {
+            const current = await this.getWithMetadata(fileId);
+            if (current?.value !== record.value || JSON.stringify(current.metadata) !== JSON.stringify(record.metadata)) return false;
+        }
+        await this.deleteFile(fileId, record.metadata);
+        return true;
+    }
+
+    async moveFile(fileId, newFileId, record, metadata) {
+        await this.put(newFileId, record.value, { metadata });
         try {
             await this.deleteFile(fileId, metadata);
             return true;
@@ -203,27 +268,4 @@ export class KVAdapter {
             return false;
         }
     }
-}
-
-function groupByIP(data) {
-    const groups = new Map();
-
-    for (const item of data) {
-        const ip = item.metadata?.UploadIP;
-        if (!ip) continue;
-
-        const group = groups.get(ip);
-        if (group) {
-            group.count++;
-            continue;
-        }
-
-        groups.set(ip, {
-            ip,
-            address: item.metadata?.UploadAddress || '未知',
-            count: 1,
-        });
-    }
-
-    return Array.from(groups.values());
 }
