@@ -84,7 +84,7 @@ export async function onRequest(context) {
             return Response.json({ success: false, message: 'Invalid file ID.' }, { status: 400, headers: corsHeaders });
         }
 
-        const batch = createMoveBatch(db, env, { remaining: 45 }, 1);
+        const batch = createMoveBatch(db, env);
         const { error, metadata, cleanupPending } = await moveFile(batch, fileId, newFileId);
         if (error) {
             const [status, message] = {
@@ -97,8 +97,7 @@ export async function onRequest(context) {
         waitUntil(batch.moves.flush());
 
         // 清除 CDN 缓存
-        const cdnUrl = `https://${url.hostname}/file/${fileId}`;
-        await purgeCFCache(env, cdnUrl);
+        await purgeCFCache(env, url.origin, fileId);
 
         // 清除 api/randomFileList 等 API 缓存
         const normalizedFolder = fileId.split('/').slice(0, -1).join('/');

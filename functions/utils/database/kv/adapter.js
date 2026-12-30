@@ -1,3 +1,4 @@
+import { effectiveListType } from '../../fileStatus.js';
 import { listPublicFiles, pickRandomFile } from './publicFiles.js';
 import { KVExpiry, buildExpiryMarkerKey } from './expiry.js';
 import { getExpiresAt } from '../../fileExpiryHelpers.js';
@@ -91,13 +92,7 @@ export class KVAdapter {
             const dir = metadata.Directory || extractDirectory(file.id) || '/';
             incrementStat(directoryStats, dir);
 
-            // 类型统计
-            let listType = metadata.ListType || 'None';
-            const label = metadata.Label || 'None';
-            if (listType !== 'White' && label === 'adult') {
-                listType = 'Block';
-            }
-            incrementStat(typeStats, listType);
+            incrementStat(typeStats, effectiveListType(metadata));
         });
         if (options.trendOnly) return { success: true, uploadTrend: finalizeUploadTrend(uploadTrend) };
 
@@ -183,6 +178,18 @@ export class KVAdapter {
             }
         };
         return this.queryFiles({ collector });
+    }
+
+    // KV 仍逐条写入，沿用 put 的到期标记和原有并发行为。
+    async restoreBatch(type, records) {
+        const results = await Promise.allSettled(records.map(({ key, value, metadata }) =>
+            this.put(key, value, type === 'files' ? { metadata } : undefined)
+        ));
+        const failures = [];
+        results.forEach((result, index) => {
+            if (result.status === 'rejected') failures.push({ record: records[index], error: result.reason });
+        });
+        return failures;
     }
 
     // 先写新标记，再保存文件。记录写入失败时，清理任务可以识别多余的标记。
